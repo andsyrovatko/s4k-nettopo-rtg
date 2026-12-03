@@ -1,0 +1,10 @@
+{
+    "typescript.tsserver.experimental.enableProjectDiagnostics": false,
+    "typescript.validate.enable": false,
+    "javascript.validate.enable": false,
+    "css.lint.unknownAtRules": "ignore",
+    "python.terminal.useEnvFile": true,
+    "files.associations": {
+        "bun.lock": "plaintext"
+    }
+}

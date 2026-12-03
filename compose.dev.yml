@@ -1,0 +1,28 @@
+# Development override for fast live-reload without rebuilding the Docker image.
+# Usage: docker compose -f compose.yaml -f compose.dev.yml up
+services:
+  nettopo-rtg:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    user: "0:0"
+    ports:
+      - "3000:3000"
+      - "5173:5173"
+    volumes:
+      - ./data:/app/data
+      - ${HOSTS_HOST_PATH:-./data/hosts}:/app/data/hosts:ro
+      - ./version.ts:/app/version.ts:ro
+      - ./shared/src:/app/shared/src
+      - ./backend/src:/app/backend/src
+      - ./frontend/src:/app/frontend/src
+      - ./frontend/public:/app/frontend/public
+      - /app/node_modules
+    environment:
+      - NODE_ENV=development
+      - PORT=3000
+      - DB_PATH=${DB_PATH:-/app/data/db/nettopo-rtg.sqlite}
+      - HOSTS_DIR=/app/data/hosts
+    command: >
+      sh -c "npm run dev -w @nettopo-rtg/backend & npm run dev -w @nettopo-rtg/frontend -- --host 0.0.0.0"

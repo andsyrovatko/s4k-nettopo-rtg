@@ -1,0 +1,85 @@
+# Antigravity & local planning notes
+.agents/
+.antigravityignore
+.antigravityrules
+SPEC.md
+plan/
+
+# Dependencies
+node_modules/
+/.pnp
+.pnp.*
+
+# Production / Build outputs
+dist/
+dist-ssr/
+build/
+out/
+*.local
+
+# Runtime Data & Storage (mounted via docker volumes on host)
+data/**
+!data/
+!data/.gitkeep
+!data/*.def
+logs/**
+!logs/
+!logs/.gitkeep
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment & Secrets
+.env
+.env.*
+.env*.local
+!.env.example
+
+# Docker Compose Local Overrides (for host-specific settings)
+docker-compose.override.yml
+docker-compose.override.yaml
+compose.override.yml
+compose.override.yaml
+*.override.yml
+*.override.yaml
+
+# Testing & Coverage
+coverage/
+*.lcov
+.nyc_output/
+
+# Editor & IDE files
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.suo
+*.sw?
+*.code-workspace
+
+# OS Generated Files
+.DS_Store
+Thumbs.db
+[Dd]esktop.ini
+
+# Python Virtual Environment & Artifacts
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+service_logs.log
+.pytest_cache/
+
+# Debug & Temporary artifacts
+debug_files/
+debug_*
+debug_crops/
+.temp/
+.cache/
+
+# Test fixtures & sensitive exports
+docs/src/

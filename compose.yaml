@@ -1,0 +1,61 @@
+#version: '3.8'
+services:
+  nettopo-rtg:
+    image: ghcr.io/andsyrovatko/s4k-nettopo-rtg:latest
+    # Uncomment to build locally instead of pulling the pre-built image:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: nettopo-rtg
+    env_file:
+      - .env
+    ports:
+      # Comment out if you run behind a reverse proxy (e.g., Nginx Proxy Manager)
+      - "3000:3000"
+    volumes:
+      - ./data:/app/data
+      - ${HOSTS_HOST_PATH:-./data/hosts}:/app/data/hosts:ro
+    restart: unless-stopped
+    init: true
+    cap_add:
+      - NET_RAW
+    cpu_shares: 1024
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: 1024M
+          pids: 500
+        reservations:
+          memory: 256M
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - NODE_OPTIONS=--max-old-space-size=512
+      - DB_PATH=${DB_PATH:-/app/data/db/nettopo-rtg.sqlite}
+      - HOSTS_DIR=/app/data/hosts
+    healthcheck:
+      test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - br-ntr
+      # - br-npm
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "5"
+
+networks:
+  br-ntr:
+    driver: bridge
+    name: br-ntr
+    driver_opts:
+      com.docker.network.bridge.name: br-ntr
+  # Optional external network when running behind Nginx Proxy Manager
+  # br-npm:
+  #   external: true
+  #   name: br-npm

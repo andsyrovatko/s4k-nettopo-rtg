@@ -1,0 +1,14 @@
+{
+  "name": "nettopo-rtg",
+  "version": "0.8.2-beta",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "build": "npm run build -w @nettopo-rtg/shared && npm run build -w @nettopo-rtg/backend && npm run build -w @nettopo-rtg/frontend",
+    "typecheck": "npm run typecheck -w @nettopo-rtg/shared && npm run typecheck -w @nettopo-rtg/backend && npm run typecheck -w @nettopo-rtg/frontend"
+  }
+}

@@ -1,0 +1,56 @@
+@import 'uplot/dist/uPlot.min.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+  scrollbar-color: #334155 #0f172a;
+}
+
+html.dark ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+html.dark ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+html.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 9999px;
+}
+
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+.uplot .u-legend {
+  display: none;
+}
+
+.uplot .u-select {
+  background: rgba(16, 185, 129, 0.22) !important;
+  border-left: 1px solid rgba(16, 185, 129, 0.85);
+  border-right: 1px solid rgba(16, 185, 129, 0.85);
+}
+
+@keyframes indeterminate-progress {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.animate-indeterminate-bar {
+  width: 35%;
+  animation: indeterminate-progress 1.4s ease-in-out infinite;
+}

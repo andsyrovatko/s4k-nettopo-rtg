@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN start_charts_locked INTEGER NOT NULL DEFAULT 0;

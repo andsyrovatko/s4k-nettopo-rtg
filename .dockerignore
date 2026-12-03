@@ -1,0 +1,74 @@
+# Version Control & IDE
+.git
+.gitignore
+.gitattributes
+.github/
+.vscode/
+.idea/
+.agents/
+*.code-workspace
+
+# Antigravity
+.agents/
+.antigravityignore
+.antigravityrules
+SPEC.md
+plan/
+
+# Dependencies & Build artifacts
+node_modules/
+dist/
+dist-ssr/
+build/
+out/
+.cache/
+.vite/
+*.tsbuildinfo
+
+# Secrets & Environment variables (DO NOT BAKE INTO IMAGE)
+.env
+.env.*
+.env*.local
+!.env.example
+
+# Docker infrastructure files
+Dockerfile*
+docker-compose*.yml
+compose*.yml
+
+# Runtime Mounts & Persistent Data (mounted via volumes)
+data/*
+!data/*.def
+!data/changelog_*.md
+logs/
+*.log
+
+# Documentation & Design assets
+docs/
+*.md
+!CHANGELOG*.md
+LICENSE
+
+# Testing & Coverage
+coverage/
+.nyc_output/
+
+# Python Virtual Environments & Caches
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.py[cod]
+service_logs.log
+
+# Temporary & Debug files
+debug_files/
+debug_*
+debug_crops/
+debug_out/
+test_out*/
+/*.png
+/*.jpg
+/*.jpeg
+/*.svg
