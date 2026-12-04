@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.9.0-beta] - 2026-12-04
+
+### Security Dependency Remediation
+- [SECURITY] Resolved all 12 GitHub Dependabot security alerts (`0` vulnerabilities in `npm audit`): bumped `@fastify/static` in `backend/package.json` from `^8.0.2` to `^11.0.0` (`11.0.0`) to fix path traversal, encoded path separator, directory listing traversal, and non-canonical URL authorization bypass vulnerabilities (8 alerts), and upgraded its transitive dependencies (`glob` `14.0.7`, `minimatch` `11.0.10`, removing `foreground-child` / `cross-spawn`).
+- [SECURITY] Added npm `overrides` in root `package.json` (`cross-spawn: ^7.1.2`, `glob: ^14.0.2`, `minimatch: ^11.0.8`) and cleanly regenerated `package-lock.json` with root workspace hoisting verified across the multi-stage `Dockerfile` build and Fastify static/SPA file serving.
+
 ## [v0.8.2-beta] - 2026-12-03
 
 ### Docker Volume Permissions & Documentation Polish

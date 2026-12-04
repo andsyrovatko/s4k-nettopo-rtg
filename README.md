@@ -4,7 +4,7 @@
 
 ### Router Traffic Grapher
 
-![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.8.2--beta-emerald?style=for-the-badge)
+![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.0--beta-emerald?style=for-the-badge)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
@@ -22,7 +22,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Public Beta Notice (`v0.8.2-beta`):** NetTopo RTG is under active development. Always keep regular backups of `./data/db` and `./data/hosts` before upgrading across beta releases.
+> **Public Beta Notice (`v0.9.0-beta`):** NetTopo RTG is under active development. Always keep regular backups of `./data/db` and `./data/hosts` before upgrading across beta releases.
 
 ---
 

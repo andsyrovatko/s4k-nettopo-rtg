@@ -4,7 +4,7 @@
 
 ### Router Traffic Grapher
 
-![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.8.2--beta-emerald?style=for-the-badge)
+![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.0--beta-emerald?style=for-the-badge)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
@@ -22,7 +22,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Повідомлення про публічну бета-версію (`v0.8.2-beta`):** NetTopo RTG активно розвивається. Завжди створюйте резервні копії `./data/db` та `./data/hosts` перед оновленням між бета-релізами.
+> **Повідомлення про публічну бета-версію (`v0.9.0-beta`):** NetTopo RTG активно розвивається. Завжди створюйте резервні копії `./data/db` та `./data/hosts` перед оновленням між бета-релізами.
 
 ---
 
