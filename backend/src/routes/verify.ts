@@ -1,14 +1,23 @@
+import '../testEnv.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { MetricsResponseDto, SearchMatchDto, SystemHealthDto, UserDto } from '@nettopo-rtg/shared';
+import type {
+  ChangelogResponseDto,
+  MetricsResponseDto,
+  RuntimeTuningSettingsDto,
+  SearchMatchDto,
+  SystemHealthDto,
+  UserDto,
+} from '@nettopo-rtg/shared';
 import { loadConfig } from '../config.js';
-import { closeDb, openDatabase } from '../db/connection.js';
+import { closeDb, openDatabase, readDbPragmas } from '../db/connection.js';
 import { runMigrations } from '../db/migrate.js';
 import { seedInitialSuperadmin } from '../auth/seed.js';
 import { buildApp } from '../app.js';
 import { AUTH_COOKIE_NAME } from '../auth/jwt.js';
+import type { BufferedMetricsSnapshot } from '../worker/ipc.js';
 
 function extractCookie(setCookieHeader: string | string[] | undefined): string {
   const list = Array.isArray(setCookieHeader) ? setCookieHeader : setCookieHeader ? [setCookieHeader] : [];
@@ -37,7 +46,14 @@ async function runApiVerification(): Promise<void> {
   runMigrations(db);
   await seedInitialSuperadmin(db, config);
 
-  const app = await buildApp(db, config, { logger: false, serveStatic: false });
+  let mockBufferedSnapshot: BufferedMetricsSnapshot | null = null;
+  const app = await buildApp(db, config, {
+    logger: false,
+    serveStatic: false,
+    metricsBridge: {
+      getBufferedMetrics: async () => mockBufferedSnapshot,
+    },
+  });
 
   try {
     // 1. Seed test host, interfaces (one visible, one hidden), and multi-tier metrics
@@ -586,6 +602,168 @@ async function runApiVerification(): Promise<void> {
     const sysBody = sysHealth.json() as SystemHealthDto;
     assert.equal(sysBody.activeHosts, 1);
     assert.equal(sysBody.activeInterfaces, 2);
+
+    // 10. Runtime tuning settings API, RBAC, PRAGMA cache sync, and changelog version
+    const opGetTuning = await app.inject({
+      method: 'GET',
+      url: '/api/settings/runtime-tuning',
+      headers: { cookie: opCookie },
+    });
+    // op1 was deactivated earlier, use newly created operator or verify 401/403
+    assert.ok(opGetTuning.statusCode === 401 || opGetTuning.statusCode === 403);
+
+    const getTuning = await app.inject({
+      method: 'GET',
+      url: '/api/settings/runtime-tuning',
+      headers: { cookie: admCookie },
+    });
+    assert.equal(getTuning.statusCode, 200);
+    const defaultTuning = (getTuning.json() as { settings: RuntimeTuningSettingsDto }).settings;
+    assert.equal(defaultTuning.diskIoProfile, 'balanced_sata');
+    assert.equal(defaultTuning.rollupChunkSize, 1500);
+    assert.equal(defaultTuning.rollupChunkPauseMs, 50);
+    assert.equal(defaultTuning.metricsFlushIntervalMinutes, 10);
+    assert.equal(defaultTuning.sqliteCacheSizeMb, 64);
+    assert.equal(defaultTuning.autoRediscoveryIntervalHours, 12);
+    assert.equal(defaultTuning.autoRediscoveryConcurrency, 2);
+    assert.equal(defaultTuning.snmpBackoffThreshold, 3);
+    assert.equal(defaultTuning.snmpBackoffMinutes, 5);
+
+    const badTuning = await app.inject({
+      method: 'PUT',
+      url: '/api/settings/runtime-tuning',
+      headers: { cookie: admCookie },
+      payload: { sqliteCacheSizeMb: 4 },
+    });
+    assert.equal(badTuning.statusCode, 400);
+
+    const badFlushTuning = await app.inject({
+      method: 'PUT',
+      url: '/api/settings/runtime-tuning',
+      headers: { cookie: admCookie },
+      payload: { metricsFlushIntervalMinutes: 20 },
+    });
+    assert.equal(badFlushTuning.statusCode, 400);
+
+    const saveTuning = await app.inject({
+      method: 'PUT',
+      url: '/api/settings/runtime-tuning',
+      headers: { cookie: admCookie },
+      payload: {
+        diskIoProfile: 'low_io',
+        sqliteCacheSizeMb: 128,
+        autoRediscoveryIntervalHours: 24,
+        autoRediscoveryConcurrency: 3,
+        snmpBackoffThreshold: 4,
+        snmpBackoffMinutes: 10,
+      },
+    });
+    assert.equal(saveTuning.statusCode, 200);
+    const savedTuning = (saveTuning.json() as { settings: RuntimeTuningSettingsDto }).settings;
+    assert.equal(savedTuning.diskIoProfile, 'low_io');
+    assert.equal(savedTuning.rollupChunkSize, 500);
+    assert.equal(savedTuning.rollupChunkPauseMs, 150);
+    assert.equal(savedTuning.metricsFlushIntervalMinutes, 15);
+    assert.equal(savedTuning.sqliteCacheSizeMb, 128);
+    assert.equal(readDbPragmas(db).cacheSize, -131072, 'PUT runtime-tuning must apply cache_size immediately');
+
+    const changelogEn = await app.inject({ method: 'GET', url: '/api/changelog?lang=en' });
+    assert.equal(changelogEn.statusCode, 200);
+    assert.equal((changelogEn.json() as ChangelogResponseDto).currentVersion, '0.10.1-beta');
+
+    const changelogUk = await app.inject({ method: 'GET', url: '/api/changelog?lang=uk' });
+    assert.equal(changelogUk.statusCode, 200);
+    assert.equal((changelogUk.json() as ChangelogResponseDto).currentVersion, '0.10.1-beta');
+
+    // 11. Zero-delay merged reads across SQLite + in-memory PollWriteBuffer snapshot (/api/metrics/batch & 5m tails)
+    const ramOnlyIfId = Number(
+      db
+        .prepare(
+          `INSERT INTO interfaces (host_id, if_index, if_descr, if_name, speed_bps, is_hidden, updated_at)
+           VALUES (?, 99, 'GigabitEthernet0/99', 'Gi0/99', 1000000000, 0, ?)`,
+        )
+        .run(hostId, now).lastInsertRowid,
+    );
+
+    const liveBucketBase = Math.floor(now / 300) * 300;
+    const tSql1 = liveBucketBase - 300;
+    const tSql2 = liveBucketBase - 240;
+    const tOverlap = liveBucketBase - 180;
+    const tRam1 = liveBucketBase - 120;
+    const tRam2 = liveBucketBase - 60;
+    const tRamLatest = liveBucketBase;
+
+    db.prepare('DELETE FROM metrics_1m WHERE interface_id = ?').run(ifVisibleId);
+    m1.run(ifVisibleId, tSql1, 10_000, 5_000);
+    m1.run(ifVisibleId, tSql2, 20_000, 10_000);
+    // Intentionally stale value at tOverlap in SQLite to verify buffered duplicate wins with 0 duplicates
+    m1.run(ifVisibleId, tOverlap, 999_999, 999_999);
+
+    mockBufferedSnapshot = {
+      metricsByInterface: {
+        [ifVisibleId]: [
+          { ts: tOverlap, inBps: 30_000, outBps: 15_000 },
+          { ts: tRam1, inBps: 40_000, outBps: 20_000 },
+          { ts: tRam2, inBps: 50_000, outBps: 25_000 },
+          { ts: tRamLatest, inBps: 60_000, outBps: 30_000 },
+        ],
+        [ramOnlyIfId]: [
+          { ts: tRam1, inBps: 120_000, outBps: 60_000 },
+          { ts: tRam2, inBps: 180_000, outBps: 90_000 },
+        ],
+      },
+      pollStateByInterface: {
+        [ifVisibleId]: {
+          lastPollTsMs: (now + 5) * 1000,
+          lastInBps: 60_000,
+          lastOutBps: 30_000,
+        },
+        [ramOnlyIfId]: {
+          lastPollTsMs: (now + 5) * 1000,
+          lastInBps: 180_000,
+          lastOutBps: 90_000,
+        },
+      },
+    };
+
+    const mergedBatchRes = await app.inject({
+      method: 'GET',
+      url: `/api/metrics/batch?interfaceIds=${ifVisibleId},${ramOnlyIfId}&from=${tSql1}&to=${tRamLatest}`,
+      headers: { cookie: admCookie },
+    });
+    assert.equal(mergedBatchRes.statusCode, 200);
+    const mergedBatch = mergedBatchRes.json() as MetricsResponseDto;
+    assert.equal(mergedBatch.resolution, '1m');
+
+    const mergedSeries1 = mergedBatch.series[String(ifVisibleId)]!;
+    assert.deepEqual(
+      mergedSeries1.ts,
+      [tSql1, tSql2, tOverlap, tRam1, tRam2, tRamLatest],
+      'Merged /api/metrics/batch 1m series must be continuous with 0 gaps and 0 duplicates across SQLite + RAM',
+    );
+    assert.deepEqual(mergedSeries1.inAvg, [10_000, 20_000, 30_000, 40_000, 50_000, 60_000]);
+    assert.equal(mergedSeries1.stats.inCurrent, 60_000);
+    assert.equal(mergedSeries1.stats.outCurrent, 30_000);
+
+    const mergedSeriesRamOnly = mergedBatch.series[String(ramOnlyIfId)]!;
+    assert.deepEqual(mergedSeriesRamOnly.ts, [tRam1, tRam2]);
+    assert.deepEqual(mergedSeriesRamOnly.inAvg, [120_000, 180_000]);
+    assert.equal(mergedSeriesRamOnly.stats.inCurrent, 180_000);
+
+    // Verify 5m resolution merges unrolled tail buckets seamlessly across SQLite + RAM buffer
+    const merged5mRes = await app.inject({
+      method: 'GET',
+      url: `/api/metrics/batch?interfaceIds=${ifVisibleId}&from=${now - 3 * 86400}&to=${tRamLatest}`,
+      headers: { cookie: admCookie },
+    });
+    assert.equal(merged5mRes.statusCode, 200);
+    const merged5m = merged5mRes.json() as MetricsResponseDto;
+    assert.equal(merged5m.resolution, '5m');
+    const tailBucketIdx = merged5m.series[String(ifVisibleId)]!.ts.indexOf(liveBucketBase);
+    assert.ok(tailBucketIdx !== -1, '5m resolution query must include live tail bucket from RAM buffer');
+    assert.equal(merged5m.series[String(ifVisibleId)]!.inAvg[tailBucketIdx], 60_000);
+
+    mockBufferedSnapshot = null;
 
     console.log('Phase 3 API verification PASSED:', {
       authAndRbac: 'ok',

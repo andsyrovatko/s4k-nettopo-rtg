@@ -5,6 +5,32 @@ import { sendSmtpMail } from './smtpClient.js';
 
 export type AlertBranding = Pick<BrandingDto, 'appName' | 'appShortTag'>;
 
+export interface DispatchedAlertRecord {
+  channel: 'telegram' | 'smtp';
+  subject: string;
+  text: string;
+  html: string;
+  suppressed: boolean;
+}
+
+let alertCaptureSink: ((record: DispatchedAlertRecord) => void) | null = null;
+
+export function setAlertCaptureSink(
+  sink: ((record: DispatchedAlertRecord) => void) | null,
+): void {
+  alertCaptureSink = sink;
+}
+
+export function isExternalNotificationsDisabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const disableFlag = (env.DISABLE_EXTERNAL_NOTIFICATIONS ?? '').trim().toLowerCase();
+  if (disableFlag === 'true' || disableFlag === '1') {
+    return true;
+  }
+  return (env.NODE_ENV ?? '').trim().toLowerCase() === 'test';
+}
+
 function resolveAlertBranding(branding?: Partial<AlertBranding>): AlertBranding {
   return {
     appName: branding?.appName?.trim() || DEFAULT_BRANDING.appName,
@@ -35,32 +61,44 @@ export function buildFailedLoginAlert(params: {
   clientIp: string;
   attempt: number;
   maxAttempts: number;
+  targetType?: 'user' | 'ip';
   tsSec?: number;
   branding?: Partial<AlertBranding>;
 }): { subject: string; text: string; html: string } {
   const { appName, appShortTag } = resolveAlertBranding(params.branding);
   const timeStr = formatAlertTimestamp(params.tsSec);
   const subject = `[${appShortTag}]: ❌ Unsuccessful login request!`;
-  const text = [
+  const scopeLabel =
+    params.targetType === 'user'
+      ? 'Existing user account'
+      : params.targetType === 'ip'
+        ? 'Non-existent username (IP Fail2Ban)'
+        : null;
+
+  const textLines = [
     subject,
     '',
     `👤 Login: ${params.username}`,
     `🕒 Time: ${timeStr}`,
     `🌐 IP: ${params.clientIp}`,
     `⚠️ Attempt: ${params.attempt}/${params.maxAttempts}`,
-  ].join('\n');
+  ];
+  if (scopeLabel) {
+    textLines.push(`🛡️ Scope: ${scopeLabel}`);
+  }
+  const text = textLines.join('\n');
 
-  const html = buildHtmlEmail(
-    subject,
-    '#d97706',
-    [
-      { label: 'Login', value: params.username },
-      { label: 'Time', value: timeStr },
-      { label: 'IP', value: params.clientIp },
-      { label: 'Attempt', value: `${params.attempt}/${params.maxAttempts}` },
-    ],
-    appName,
-  );
+  const htmlRows = [
+    { label: 'Login', value: params.username },
+    { label: 'Time', value: timeStr },
+    { label: 'IP', value: params.clientIp },
+    { label: 'Attempt', value: `${params.attempt}/${params.maxAttempts}` },
+  ];
+  if (scopeLabel) {
+    htmlRows.push({ label: 'Scope', value: scopeLabel });
+  }
+
+  const html = buildHtmlEmail(subject, '#d97706', htmlRows, appName);
 
   return { subject, text, html };
 }
@@ -176,6 +214,17 @@ export async function sendTelegramMessage(
     throw new Error('Telegram Bot Token and Chat ID are required');
   }
 
+  if (isExternalNotificationsDisabled()) {
+    alertCaptureSink?.({
+      channel: 'telegram',
+      subject: text.split('\n')[0] ?? '',
+      text,
+      html: '',
+      suppressed: true,
+    });
+    return;
+  }
+
   const url = `https://api.telegram.org/bot${encodeURIComponent(cleanToken)}/sendMessage`;
   const res = await fetch(url, {
     method: 'POST',
@@ -198,6 +247,28 @@ async function dispatchChannels(
   config: NotificationRuntimeConfig,
   payload: { subject: string; text: string; html: string },
 ): Promise<void> {
+  if (isExternalNotificationsDisabled()) {
+    if (config.telegramEnabled && config.telegramBotToken && config.telegramChatId) {
+      alertCaptureSink?.({
+        channel: 'telegram',
+        subject: payload.subject,
+        text: payload.text,
+        html: payload.html,
+        suppressed: true,
+      });
+    }
+    if (config.smtpEnabled && config.smtpHost && config.smtpFrom && config.smtpTo) {
+      alertCaptureSink?.({
+        channel: 'smtp',
+        subject: payload.subject,
+        text: payload.text,
+        html: payload.html,
+        suppressed: true,
+      });
+    }
+    return;
+  }
+
   const jobs: Array<Promise<unknown>> = [];
 
   if (config.telegramEnabled && config.telegramBotToken && config.telegramChatId) {
@@ -241,6 +312,7 @@ export function dispatchFailedLoginAlert(
     clientIp: string;
     attempt: number;
     maxAttempts: number;
+    targetType?: 'user' | 'ip';
     tsSec?: number;
     branding?: Partial<AlertBranding>;
   },

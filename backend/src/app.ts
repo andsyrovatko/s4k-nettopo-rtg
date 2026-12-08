@@ -22,11 +22,13 @@ import { registerBackupRoutes } from './routes/backups.js';
 import { registerStartChartsRoutes } from './routes/startCharts.js';
 import { registerSettingsRoutes } from './routes/settings.js';
 import type { PollerBridge } from './worker/bridge.js';
+import type { MetricsBridgeReader } from './routes/metrics.js';
 
 export interface BuildAppOptions {
   logger?: boolean;
   serveStatic?: boolean;
   pollerBridge?: PollerBridge;
+  metricsBridge?: MetricsBridgeReader;
   backupService?: BackupService;
 }
 
@@ -104,9 +106,9 @@ export async function buildApp(
   registerHostRoutes(app, liveDb, config, guards, options.pollerBridge);
   registerInterfaceRoutes(app, liveDb, guards);
   registerSearchRoutes(app, liveDb, guards);
-  registerMetricsRoutes(app, liveDb, guards);
+  registerMetricsRoutes(app, liveDb, guards, options.metricsBridge ?? options.pollerBridge);
   registerStartChartsRoutes(app, liveDb, config, guards);
-  registerSettingsRoutes(app, liveDb, config, guards);
+  registerSettingsRoutes(app, liveDb, config, guards, options.pollerBridge);
   registerAdminRoutes(app, liveDb, config, guards, options.pollerBridge);
   registerBackupRoutes(app, config, guards, backupService);
 

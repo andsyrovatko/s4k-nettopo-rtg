@@ -4,7 +4,7 @@
 
 ### Router Traffic Grapher
 
-![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.0--beta-emerald?style=for-the-badge)
+![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.1--beta-emerald?style=for-the-badge)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
@@ -22,7 +22,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Public Beta Notice (`v0.9.0-beta`):** NetTopo RTG is under active development. Always keep regular backups of `./data/db` and `./data/hosts` before upgrading across beta releases.
+> **Public Beta Notice (`v0.9.1-beta`):** NetTopo RTG is under active development. Always keep regular backups of `./data/db` and `./data/hosts` before upgrading across beta releases.
 
 ---
 
@@ -53,7 +53,7 @@
 ### Multi-Tier SQLite Storage & Search
 - **Clustered Time-Series Rollups:** Automatic cascading aggregation across `1m`, `5m`, `30m`, `2h`, and `1d` retention tiers stored in `WITHOUT ROWID` clustered B-tree tables with automated pruning and `PRAGMA incremental_vacuum`.
 - **Full-Text Port Search:** Fast `FTS5` trigram search across interface descriptions and port aliases (with `LIKE` fallback for short queries and full Cyrillic support).
-- **1024 MB Memory Envelope:** Tuned SQLite WAL PRAGMAs (`cache_size=-32768`, `mmap_size=0`, `synchronous=NORMAL`, `busy_timeout=5000`) and V8 `--max-old-space-size=512`.
+- **1536 MB Memory Envelope:** Tuned SQLite WAL PRAGMAs (`cache_size=-65536` default / configurable `16–512` MB, `temp_store=MEMORY`, `mmap_size=0`, `synchronous=NORMAL`, `wal_autocheckpoint=0` with managed `2.5m` `PASSIVE` checkpoints + `>128 MB` `TRUNCATE` safety valve, `busy_timeout=15000`), configurable `10–15m` RAM write-coalescing buffer for `metrics_1m` + lazy `5–8m` `interface_poll_state` flushes with zero-delay merged chart reads, and V8 `--max-old-space-size=768`.
 
 ### Interactive Graphing & Navigation
 - **`uPlot` Canvas Charts:** High-FPS interactive graphs with lazy `IntersectionObserver` mounting, synchronized crosshairs across stacked charts, drag-to-zoom, optional `Max` peak overlays, and classic MRTG IN/OUT legends.
@@ -81,7 +81,7 @@ NetTopo RTG packages the React static bundle, Fastify REST API, SQLite WAL engin
 | --- | --- | --- |
 | **OS** | Linux x86_64 / ARM64 (Debian 12, Ubuntu 22.04/24.04) | Linux x86_64 (Debian 12 / Ubuntu 24.04 LTS) |
 | **vCPU** | 1 vCPU | 2+ vCPUs |
-| **RAM** | 512 MB | 1,024 MB (`compose.yaml` container limit) |
+| **RAM** | 512 MB (up to ~100 hosts) | 1,536 – 2,048 MB (500+ hosts / OLT; default container limit in `compose.yaml` is 1536M) |
 | **Storage** | 10 GB SSD | 20+ GB SSD (scales with SQLite DB + backups) |
 | **Software** | Docker Engine 24+ & Docker Compose v2 | Docker Engine 26+ & Docker Compose v2 |
 

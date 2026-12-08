@@ -2,13 +2,17 @@ import type { FastifyInstance } from 'fastify';
 import { resolveTimeRange } from '@nettopo-rtg/shared';
 import type { SqliteDatabase } from '../db/connection.js';
 import type { AuthGuards } from '../auth/rbac.js';
-import { queryHostMetrics, queryMetricsForInterfaces } from '../db/queries/metrics.js';
+import { queryMetricsForInterfaces } from '../db/queries/metrics.js';
 import { parseStrictPositiveInt, parseStrictPositiveIntList } from '../security/sanitize.js';
+import type { PollerBridge } from '../worker/bridge.js';
+
+export type MetricsBridgeReader = Pick<PollerBridge, 'getBufferedMetrics'>;
 
 export function registerMetricsRoutes(
   app: FastifyInstance,
   db: SqliteDatabase,
   guards: AuthGuards,
+  pollerBridge?: MetricsBridgeReader,
 ): void {
   app.get<{
     Params: { id: string };
@@ -35,21 +39,53 @@ export function registerMetricsRoutes(
       return reply.code(400).send({ error: 'Invalid from/to time range' });
     }
 
-    let interfaceIds: number[] | undefined;
+    let requestedIds: number[] | undefined;
     if (request.query.interfaceIds) {
       const parsedIds = parseStrictPositiveIntList(request.query.interfaceIds, 200);
       if (parsedIds === null) {
         return reply.code(400).send({ error: 'Invalid or oversized interfaceIds parameter' });
       }
-      interfaceIds = parsedIds;
+      requestedIds = parsedIds;
     }
 
-    const result = queryHostMetrics(db, {
-      hostId,
+    let targetInterfaceIds: number[];
+    if (requestedIds && requestedIds.length > 0) {
+      const placeholders = requestedIds.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT id FROM interfaces
+           WHERE host_id = ? AND is_stale = 0 AND id IN (${placeholders})
+           ORDER BY display_order ASC, if_index ASC`,
+        )
+        .all(hostId, ...requestedIds) as { id: number }[];
+      targetInterfaceIds = rows.map((r) => r.id);
+    } else {
+      const rows = db
+        .prepare(
+          `SELECT id FROM interfaces
+           WHERE host_id = ? AND is_hidden = 0 AND is_stale = 0
+           ORDER BY display_order ASC, if_index ASC`,
+        )
+        .all(hostId) as { id: number }[];
+      targetInterfaceIds = rows.map((r) => r.id);
+    }
+
+    // IPC-first -> SQLite-second prevents gaps if a buffer flush runs concurrently
+    const bufferedSnapshot =
+      pollerBridge && targetInterfaceIds.length > 0
+        ? await pollerBridge.getBufferedMetrics(
+            targetInterfaceIds,
+            Math.max(0, resolved.from - 60),
+            resolved.to,
+          )
+        : null;
+
+    const result = queryMetricsForInterfaces(db, {
+      interfaceIds: targetInterfaceIds,
       fromTs: resolved.from,
       toTs: resolved.to,
-      interfaceIds,
       nowSec,
+      bufferedSnapshot,
     });
 
     return reply.code(200).send(result);
@@ -82,12 +118,24 @@ export function registerMetricsRoutes(
          WHERE h.is_archived = 0 AND i.is_stale = 0 AND i.id IN (${placeholders})`,
       )
       .all(...interfaceIds) as { id: number }[];
+    const targetInterfaceIds = validRows.map((r) => r.id);
+
+    // IPC-first -> SQLite-second prevents gaps if a buffer flush runs concurrently
+    const bufferedSnapshot =
+      pollerBridge && targetInterfaceIds.length > 0
+        ? await pollerBridge.getBufferedMetrics(
+            targetInterfaceIds,
+            Math.max(0, resolved.from - 60),
+            resolved.to,
+          )
+        : null;
 
     const result = queryMetricsForInterfaces(db, {
-      interfaceIds: validRows.map((r) => r.id),
+      interfaceIds: targetInterfaceIds,
       fromTs: resolved.from,
       toTs: resolved.to,
       nowSec,
+      bufferedSnapshot,
     });
 
     return reply.code(200).send(result);

@@ -1,3 +1,4 @@
+import '../testEnv.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,7 +7,7 @@ import snmp from 'net-snmp';
 import { closeDb, openDatabase } from '../db/connection.js';
 import { runMigrations } from '../db/migrate.js';
 import { syncHostConfigs } from './configSync.js';
-import { parseFpingStderr } from './icmpChecker.js';
+import { parseFpingStderr, runIcmpCheck } from './icmpChecker.js';
 import {
   normalizeInterfaceName,
   resolveInterfaceAlias,
@@ -27,28 +28,37 @@ import {
   snmpSubtree,
 } from './snmpUtils.js';
 import {
+  DEFAULT_PRUNE_BATCH_SIZE,
+  DEFAULT_PRUNE_PAUSE_MS,
   purgeStaleInterfaces,
   purgeStaleInterfacesAsync,
   runHourlyRollupsAndMaintenance,
   runHourlyRollupsAndMaintenanceAsync,
   runRollup5m,
+  runRollup5mDetailedAsync,
+  WAL_CHECKPOINT_BATCH_INTERVAL,
 } from './rollupEngine.js';
 import {
   computeNextPollSlot,
+  getWalFileSizeBytes,
   POLL_SLOT_STEP_MS,
   PollerScheduler,
   REDISCOVERY_CONCURRENCY,
+  runManagedWalCheckpoint,
   SnmpSuccessTracker,
 } from './scheduler.js';
+import { PollWriteBuffer } from './writeBuffer.js';
 import {
   chunkArray,
   clearHostSnmpCapabilities,
   computeOnuBackfillBucketTs,
+  getHostSnmpBackoffState,
   getHostSnmpCapabilities,
   isBackgroundOnuWalkInFlight,
   isVirtualOnuInterface,
   MAX_ONU_BACKFILL_BUCKETS,
   pollSingleHost,
+  resetHostSnmpBackoff,
   resolvePollBucketTs,
   runSnmpPoll,
   type PollHostRow,
@@ -1189,6 +1199,556 @@ async function runWorkerVerification(): Promise<void> {
       scheduler.getTelemetry().lastRollupHourlyAt !== null,
       'Hourly maintenance must run once poll slots are idle',
     );
+
+    // 14. Chunked non-blocking 5m rollup across multiple interfaces with inter-chunk pause
+    const chunkIfIds: number[] = [];
+    const chunkBaseTs = Math.floor((now - 900) / 300) * 300;
+    const insertChunkIf = db.prepare(
+      `INSERT INTO interfaces (host_id, if_index, if_descr, speed_bps, updated_at)
+       VALUES (?, ?, ?, 1000000000, ?)`,
+    );
+    const insertChunkTx = db.transaction(() => {
+      for (let idx = 0; idx < 250; idx += 1) {
+        const resIf = insertChunkIf.run(hostRow.id, 2000 + idx, `Gi1/${idx}`, now);
+        const cIfId = Number(resIf.lastInsertRowid);
+        chunkIfIds.push(cIfId);
+        insert1m.run(cIfId, chunkBaseTs, 1000 + idx, 500 + idx);
+        insert1m.run(cIfId, chunkBaseTs + 60, 2000 + idx, 1000 + idx);
+      }
+    });
+    insertChunkTx();
+
+    db.prepare("DELETE FROM rollup_state WHERE tier = '5m'").run();
+    const chunkedStats = await runRollup5mDetailedAsync(db, chunkBaseTs + 300, {
+      chunkSize: 100,
+      chunkPauseMs: 5,
+    });
+    assert.ok(chunkedStats.rolledBuckets >= 250, 'Chunked 5m rollup must aggregate all 250 interfaces');
+    assert.ok(chunkedStats.chunks >= 3, `Expected >= 3 chunks for 250 interfaces at chunkSize=100, got ${chunkedStats.chunks}`);
+    assert.ok(chunkedStats.pausedMs >= 10, `Expected inter-chunk pause >= 10ms, got ${chunkedStats.pausedMs}`);
+    const checkChunkRow = db
+      .prepare('SELECT in_avg, in_max, samples FROM metrics_5m WHERE interface_id = ? AND ts = ?')
+      .get(chunkIfIds[0]!, chunkBaseTs) as { in_avg: number; in_max: number; samples: number } | undefined;
+    assert.deepEqual(checkChunkRow, { in_avg: 1500, in_max: 2000, samples: 2 });
+
+    // 15. Smart SNMP host backoff (cooldown on consecutive full timeouts, reset on recovery)
+    resetHostSnmpBackoff();
+    const backoffHostId = Number(
+      db
+        .prepare(
+          `INSERT INTO hosts (hostname, group_name, source_path, ip, snmp_version, snmp_community, snmp_counter_bits, status, created_at, updated_at)
+           VALUES ('timeout-sw-01', 'access', 'access_switches/timeout-sw-01', '198.51.100.250', 2, 'publicro', 64, 'UP', ?, ?)`,
+        )
+        .run(now, now).lastInsertRowid,
+    );
+    const backoffIfId = Number(
+      db
+        .prepare(
+          `INSERT INTO interfaces (host_id, if_index, if_descr, if_name, speed_bps, updated_at)
+           VALUES (?, 1, 'Gi0/1', 'Gi0/1', 1000000000, ?)`,
+        )
+        .run(backoffHostId, now).lastInsertRowid,
+    );
+
+    let transportCalls = 0;
+    let shouldTimeout = true;
+    const backoffTransportFactory: SnmpPollTransportFactory = () => {
+      transportCalls += 1;
+      return {
+        get: async (oids) => {
+          if (shouldTimeout) {
+            throw new Error('RequestTimedOutError: Request timed out');
+          }
+          if (oids.length === 1 && oids[0] === '1.3.6.1.2.1.1.3.0') {
+            return [{ oid: oids[0], type: snmp.ObjectType.TimeTicks, value: 200_000 }];
+          }
+          return oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter64, value: 1_000_000n }));
+        },
+        close: () => {},
+      };
+    };
+
+    const tStartMs = now * 1000;
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      await runSnmpPoll(
+        db,
+        [backoffHostId],
+        1,
+        undefined,
+        tStartMs + cycle * 60_000,
+        now + cycle * 60,
+        backoffTransportFactory,
+        { hostTimeoutMs: 1000, backoffThreshold: 3, backoffMinutes: 5 },
+      );
+    }
+    assert.equal(transportCalls, 3, 'First 3 consecutive timeouts should attempt SNMP');
+    assert.equal(getHostSnmpBackoffState(backoffHostId).consecutiveTimeouts, 3);
+    assert.ok(getHostSnmpBackoffState(backoffHostId).backoffUntilMs !== null);
+
+    // Next 4 minutes must be skipped without calling transport
+    for (let cycle = 3; cycle <= 6; cycle += 1) {
+      const skippedRes = await runSnmpPoll(
+        db,
+        [backoffHostId],
+        1,
+        undefined,
+        tStartMs + cycle * 60_000,
+        now + cycle * 60,
+        backoffTransportFactory,
+        { hostTimeoutMs: 1000, backoffThreshold: 3, backoffMinutes: 5 },
+      );
+      assert.equal(skippedRes.backedOffHosts, 1);
+    }
+    assert.equal(transportCalls, 3, 'Host in cooldown must not invoke SNMP transport');
+
+    // At +5m after cooldown started (cycle 2 + 5m = minute 7), host retries and recovers
+    shouldTimeout = false;
+    await runSnmpPoll(
+      db,
+      [backoffHostId],
+      1,
+      undefined,
+      tStartMs + 7 * 60_000,
+      now + 7 * 60,
+      backoffTransportFactory,
+      { hostTimeoutMs: 1000, backoffThreshold: 3, backoffMinutes: 5 },
+    );
+    assert.equal(transportCalls, 4, 'Host must retry once backoff cooldown expires');
+    assert.equal(getHostSnmpBackoffState(backoffHostId).consecutiveTimeouts, 0, 'Successful poll must reset backoff');
+    assert.ok(
+      db.prepare('SELECT last_in_octets FROM interface_poll_state WHERE interface_id = ?').get(backoffIfId),
+    );
+
+    // 16. PollWriteBuffer batching, coalescing & in-memory baseline continuity
+    const bufHostId = Number(
+      db
+        .prepare(
+          `INSERT INTO hosts (hostname, group_name, source_path, ip, snmp_version, snmp_community, snmp_counter_bits, status, created_at, updated_at)
+           VALUES ('buf-sw-01', 'access', 'access_switches/buf-sw-01', '198.51.100.251', 2, 'publicro', 64, 'UP', ?, ?)`,
+        )
+        .run(now, now).lastInsertRowid,
+    );
+    const bufIfId = Number(
+      db
+        .prepare(
+          `INSERT INTO interfaces (host_id, if_index, if_descr, if_name, speed_bps, updated_at)
+           VALUES (?, 1, 'Gi0/1', 'Gi0/1', 1000000000, ?)`,
+        )
+        .run(bufHostId, now).lastInsertRowid,
+    );
+
+    const writeBuffer = new PollWriteBuffer(db);
+    let octetsCounter = 1_000n;
+    const bufferedTransportFactory: SnmpPollTransportFactory = () => ({
+      get: async (oids) => {
+        if (oids.length === 1 && oids[0] === '1.3.6.1.2.1.1.3.0') {
+          return [{ oid: oids[0], type: snmp.ObjectType.TimeTicks, value: 300_000 }];
+        }
+        return oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter64, value: octetsCounter }));
+      },
+      close: () => {},
+    });
+
+    const bufBaseSlotMs = (now + 600) * 1000;
+    const bufBaseMinTs = now + 600;
+    // Poll 1 establishes baseline in PollWriteBuffer memory (NOT yet flushed to DB)
+    await runSnmpPoll(
+      db,
+      [bufHostId],
+      1,
+      undefined,
+      bufBaseSlotMs,
+      bufBaseMinTs,
+      bufferedTransportFactory,
+      { hostTimeoutMs: 1000, writeBuffer },
+    );
+    assert.equal(
+      db.prepare('SELECT interface_id FROM interface_poll_state WHERE interface_id = ?').get(bufIfId),
+      undefined,
+      'PollWriteBuffer must defer interface_poll_state writes until lazy flush',
+    );
+    assert.ok(
+      writeBuffer.getPollState(bufIfId),
+      'PollWriteBuffer must keep latest counter baseline in memory',
+    );
+
+    // Poll 2 (+1,000 octets after 25ms -> ~320 kbps < 1 Gbps) must compute rate using in-memory baseline before flushLazy!
+    await new Promise((r) => setTimeout(r, 25));
+    octetsCounter = 2_000n;
+    const bufRes2 = await runSnmpPoll(
+      db,
+      [bufHostId],
+      1,
+      undefined,
+      bufBaseSlotMs + 60_000,
+      bufBaseMinTs + 60,
+      bufferedTransportFactory,
+      { hostTimeoutMs: 1000, writeBuffer },
+    );
+    assert.equal(bufRes2.samplesWritten, 1, 'Second poll must compute valid sample from in-memory pollStateCache');
+    assert.deepEqual(
+      db.prepare('SELECT COUNT(*) AS cnt FROM metrics_1m WHERE interface_id = ?').get(bufIfId),
+      { cnt: 0 },
+      'Metrics must remain buffered until flushPending runs',
+    );
+
+    const pendingRes = writeBuffer.flushPending(db);
+    assert.equal(pendingRes.metricsFlushed, 1, 'flushPending must persist buffered metrics_1m in one batch');
+    assert.equal(
+      db.prepare('SELECT interface_id FROM interface_poll_state WHERE interface_id = ?').get(bufIfId),
+      undefined,
+      'flushPending must not flush lazy interface_poll_state yet',
+    );
+    const metricRowBuf = db
+      .prepare('SELECT in_bps, out_bps FROM metrics_1m WHERE interface_id = ?')
+      .get(bufIfId) as { in_bps: number; out_bps: number } | undefined;
+    assert.ok(metricRowBuf && metricRowBuf.in_bps > 0, 'Flushed buffered metric must have positive bps');
+
+    // Enqueue volatile ICMP fields and coalesce with SNMP volatile fields, then verify flushLazy persists all
+    writeBuffer.enqueueHostVolatile({
+      hostId: bufHostId,
+      lastSeenAt: bufBaseMinTs + 60,
+      latencyMs: 3.5,
+      hasLatency: true,
+      updatedAt: bufBaseMinTs + 60,
+    });
+    const lazyRes = writeBuffer.flushLazy(db);
+    assert.equal(lazyRes.pollStatesFlushed, 1);
+    assert.equal(lazyRes.hostVolatilesFlushed, 1);
+
+    const flushedState = db
+      .prepare('SELECT last_in_octets, last_in_bps FROM interface_poll_state WHERE interface_id = ?')
+      .get(bufIfId) as { last_in_octets: string; last_in_bps: number } | undefined;
+    assert.equal(flushedState?.last_in_octets, '2000');
+    assert.ok((flushedState?.last_in_bps ?? 0) > 0);
+    const flushedHost = db
+      .prepare('SELECT latency_ms, last_poll_at FROM hosts WHERE id = ?')
+      .get(bufHostId) as { latency_ms: number | null; last_poll_at: number | null };
+    assert.equal(flushedHost.latency_ms, 3.5);
+    assert.ok(flushedHost.last_poll_at !== null);
+
+    // 17. Merged 5m rollup across SQLite metrics_1m + unflushed RAM buffer (and RAM-only new interface)
+    const rollupMergeBaseTs = Math.floor((now - 1800) / 300) * 300;
+    const mergedIf1 = Number(
+      db
+        .prepare(
+          `INSERT INTO interfaces (host_id, if_index, if_descr, speed_bps, updated_at)
+           VALUES (?, 9101, 'MergedSQLAndRAM', 1000000000, ?)`,
+        )
+        .run(bufHostId, now).lastInsertRowid,
+    );
+    const mergedIf2 = Number(
+      db
+        .prepare(
+          `INSERT INTO interfaces (host_id, if_index, if_descr, speed_bps, updated_at)
+           VALUES (?, 9102, 'RAMOnlyNewIf', 1000000000, ?)`,
+        )
+        .run(bufHostId, now).lastInsertRowid,
+    );
+
+    // 2 points in SQLite + overlapping point at +60 + 2 newer points in RAM buffer -> avg (1000 + 2000 + 3000 + 4000) / 4 = 2500
+    insert1m.run(mergedIf1, rollupMergeBaseTs, 1000, 500);
+    insert1m.run(mergedIf1, rollupMergeBaseTs + 60, 99999, 99999);
+
+    const rollupBuffer = new PollWriteBuffer(db);
+    rollupBuffer.enqueueMetric(mergedIf1, rollupMergeBaseTs + 60, 2000, 1000, false);
+    rollupBuffer.enqueueMetric(mergedIf1, rollupMergeBaseTs + 120, 3000, 1500, false);
+    rollupBuffer.enqueueMetric(mergedIf1, rollupMergeBaseTs + 180, 4000, 2000, false);
+    rollupBuffer.enqueueMetric(mergedIf2, rollupMergeBaseTs, 6000, 3000, false);
+    rollupBuffer.enqueueMetric(mergedIf2, rollupMergeBaseTs + 60, 8000, 4000, false);
+
+    // Verify getBufferedSnapshot returns sorted slice + pollState
+    rollupBuffer.enqueuePollState({
+      interfaceId: mergedIf2,
+      lastPollTsMs: (rollupMergeBaseTs + 60) * 1000,
+      lastSysUptimeTicks: 123_456,
+      lastInOctets: '5000',
+      lastOutOctets: '2500',
+      lastInBps: 8000,
+      lastOutBps: 4000,
+    });
+    const snap = rollupBuffer.getBufferedSnapshot([mergedIf1, mergedIf2], rollupMergeBaseTs, rollupMergeBaseTs + 180);
+    assert.deepEqual(
+      snap.metricsByInterface[mergedIf1]?.map((p) => p.ts),
+      [rollupMergeBaseTs + 60, rollupMergeBaseTs + 120, rollupMergeBaseTs + 180],
+    );
+    assert.equal(snap.pollStateByInterface[mergedIf2]?.lastInBps, 8000);
+
+    // Set rollup_state just before rollupMergeBaseTs so only [rollupMergeBaseTs, rollupMergeBaseTs + 300) runs
+    db.prepare(
+      `INSERT INTO rollup_state (tier, last_bucket_ts, updated_at)
+       VALUES ('5m', ?, ?)
+       ON CONFLICT(tier) DO UPDATE SET last_bucket_ts = excluded.last_bucket_ts`,
+    ).run(rollupMergeBaseTs - 300, now);
+
+    const mergedRollupStats = await runRollup5mDetailedAsync(db, rollupMergeBaseTs + 300, {
+      chunkSize: 100,
+      chunkPauseMs: 0,
+      bufferedMetrics: rollupBuffer.getBufferedMetricsMap(),
+    });
+    assert.ok(mergedRollupStats.rolledBuckets >= 2);
+    const rolledMerged1 = db
+      .prepare('SELECT in_avg, in_max, out_avg, out_max, samples FROM metrics_5m WHERE interface_id = ? AND ts = ?')
+      .get(mergedIf1, rollupMergeBaseTs) as {
+      in_avg: number;
+      in_max: number;
+      out_avg: number;
+      out_max: number;
+      samples: number;
+    };
+    assert.deepEqual(rolledMerged1, {
+      in_avg: 2500,
+      in_max: 4000,
+      out_avg: 1250,
+      out_max: 2000,
+      samples: 4,
+    });
+    const rolledMerged2 = db
+      .prepare('SELECT in_avg, in_max, out_avg, out_max, samples FROM metrics_5m WHERE interface_id = ? AND ts = ?')
+      .get(mergedIf2, rollupMergeBaseTs) as {
+      in_avg: number;
+      in_max: number;
+      out_avg: number;
+      out_max: number;
+      samples: number;
+    };
+    assert.deepEqual(rolledMerged2, {
+      in_avg: 7000,
+      in_max: 8000,
+      out_avg: 3500,
+      out_max: 4000,
+      samples: 2,
+    });
+
+    // 18. Graceful shutdown (PollerScheduler.stop()) flushes both metrics_1m AND interface_poll_state
+    const shutdownScheduler = new PollerScheduler(
+      db,
+      { hostsDir, snmpConcurrency: 1, demoMode: false },
+      () => {},
+    );
+    await shutdownScheduler.runPollSlotWithWatchdog(5, async () => {
+      // Simulate direct poller buffering into shutdownScheduler's internal PollWriteBuffer via flush test
+      // by inspecting flushMetrics/flushAll after enqueueing through runSnmpPoll:
+    });
+    // Use internal scheduler buffer via getBufferedMetricsSnapshot after running a poll against scheduler's writeBuffer
+    // Trigger stop() on a scheduler whose writeBuffer has queued metrics + pollState
+    const internalBuffer = (shutdownScheduler as unknown as { writeBuffer: PollWriteBuffer }).writeBuffer;
+    const shutdownTs = rollupMergeBaseTs + 900;
+    internalBuffer.enqueueMetric(mergedIf2, shutdownTs, 11_111, 22_222, false);
+    internalBuffer.enqueuePollState({
+      interfaceId: mergedIf2,
+      lastPollTsMs: shutdownTs * 1000,
+      lastSysUptimeTicks: 999_000,
+      lastInOctets: '999999',
+      lastOutOctets: '888888',
+      lastInBps: 11_111,
+      lastOutBps: 22_222,
+    });
+    assert.equal(
+      db.prepare('SELECT in_bps FROM metrics_1m WHERE interface_id = ? AND ts = ?').get(mergedIf2, shutdownTs),
+      undefined,
+    );
+    await shutdownScheduler.stop();
+    const afterShutdownMetric = db
+      .prepare('SELECT in_bps, out_bps FROM metrics_1m WHERE interface_id = ? AND ts = ?')
+      .get(mergedIf2, shutdownTs) as { in_bps: number; out_bps: number } | undefined;
+    assert.deepEqual(afterShutdownMetric, { in_bps: 11_111, out_bps: 22_222 });
+    const afterShutdownState = db
+      .prepare('SELECT last_in_octets, last_in_bps FROM interface_poll_state WHERE interface_id = ?')
+      .get(mergedIf2) as { last_in_octets: string; last_in_bps: number } | undefined;
+    assert.deepEqual(afterShutdownState, { last_in_octets: '999999', last_in_bps: 11_111 });
+
+    // 19. Slot watchdog AbortSignal actually cancels stuck SNMP transports and ICMP checks
+    let closedByWatchdog = false;
+    let startedQueuedHosts = 0;
+    const watchdogAbortScheduler = new PollerScheduler(
+      db,
+      { hostsDir, snmpConcurrency: 1, slotWatchdogMs: 80 },
+      () => {},
+    );
+    const watchdogResult = await watchdogAbortScheduler.runPollSlotWithWatchdog(4, async (_activeHosts, signal) => {
+      await runSnmpPoll(
+        db,
+        [bufHostId],
+        1,
+        undefined,
+        bufBaseSlotMs + 120_000,
+        bufBaseMinTs + 120,
+        () => {
+          startedQueuedHosts += 1;
+          return {
+            get: () => new Promise(() => {}),
+            close: () => {
+              closedByWatchdog = true;
+            },
+          };
+        },
+        { hostTimeoutMs: 10_000, signal, writeBuffer },
+      );
+    });
+    assert.equal(watchdogResult.timedOut, true);
+    assert.equal(startedQueuedHosts, 1);
+    assert.equal(closedByWatchdog, true, 'Watchdog AbortSignal must close active SNMP transport');
+
+    const preAbortedController = new AbortController();
+    preAbortedController.abort(new Error('pre-aborted'));
+    const abortedIcmp = await runIcmpCheck(db, [bufHostId], { signal: preAbortedController.signal });
+    assert.equal(abortedIcmp.timedOut, true, 'Pre-aborted ICMP check must abort immediately');
+    assert.deepEqual(abortedIcmp.upHostIds, []);
+
+    // 18. Managed WAL checkpoint & > threshold TRUNCATE safety valve
+    assert.ok(getWalFileSizeBytes(db) > 0, 'WAL file should be non-empty after writes with wal_autocheckpoint=0');
+    const safetyValveRes = runManagedWalCheckpoint(db, { truncateThresholdBytes: 1 });
+    assert.equal(safetyValveRes.mode, 'truncate', 'Safety valve must escalate to TRUNCATE when WAL exceeds threshold');
+    assert.equal(safetyValveRes.walBytesAfter, 0, 'TRUNCATE safety valve must reset WAL file size to 0 bytes');
+
+    // 20. Non-blocking chunked hourly maintenance (30m/2h/1d rollups + 70k+ row retention prune + WAL checkpoints)
+    assert.ok(
+      DEFAULT_PRUNE_BATCH_SIZE >= 2000 && DEFAULT_PRUNE_BATCH_SIZE <= 5000,
+      'DEFAULT_PRUNE_BATCH_SIZE must be within 2,000–5,000 rows',
+    );
+    assert.ok(
+      DEFAULT_PRUNE_PAUSE_MS >= 50 && DEFAULT_PRUNE_PAUSE_MS <= 100,
+      'DEFAULT_PRUNE_PAUSE_MS must be within 50–100ms',
+    );
+    assert.ok(
+      WAL_CHECKPOINT_BATCH_INTERVAL >= 20 && WAL_CHECKPOINT_BATCH_INTERVAL <= 30,
+      'WAL_CHECKPOINT_BATCH_INTERVAL must be within 20–30 batches',
+    );
+
+    const maintNow = Math.ceil((now + 7200) / 86400) * 86400 + 86400;
+    const cascadeIfIds: number[] = [];
+    const insert5mSeed = db.prepare(
+      'INSERT OR REPLACE INTO metrics_5m (interface_id, ts, in_avg, in_max, out_avg, out_max, samples) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insert30mSeed = db.prepare(
+      'INSERT OR REPLACE INTO metrics_30m (interface_id, ts, in_avg, in_max, out_avg, out_max, samples) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+    const insert2hSeed = db.prepare(
+      'INSERT OR REPLACE INTO metrics_2h (interface_id, ts, in_avg, in_max, out_avg, out_max, samples) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+
+    let singleBulkIfId = 0;
+    const seedHourlyTx = db.transaction(() => {
+      for (let i = 0; i < 150; i += 1) {
+        const resIf = insertChunkIf.run(hostRow.id, 5000 + i, `Te0/${i}`, now);
+        const cIfId = Number(resIf.lastInsertRowid);
+        cascadeIfIds.push(cIfId);
+        // 2 completed 30m buckets: [maintNow - 3600, maintNow - 1800) and [maintNow - 1800, maintNow)
+        insert5mSeed.run(cIfId, maintNow - 3600, 1000, 1200, 500, 600, 5);
+        insert5mSeed.run(cIfId, maintNow - 1800, 2000, 2400, 1000, 1200, 5);
+        // 1 completed 2h bucket: [maintNow - 7200, maintNow)
+        insert30mSeed.run(cIfId, maintNow - 7200, 1500, 2400, 750, 1200, 10);
+        // 1 completed 1d bucket: [maintNow - 86400, maintNow)
+        insert2hSeed.run(cIfId, maintNow - 86400, 1500, 2400, 750, 1200, 20);
+      }
+
+      // 20 interfaces * 3,000 expired 1m rows = 60,000 rows (+ 5 fresh rows each)
+      for (let i = 0; i < 20; i += 1) {
+        const pIfId = cascadeIfIds[i]!;
+        for (let j = 0; j < 3_000; j += 1) {
+          insert1m.run(pIfId, maintNow - 49 * 3600 - j * 60, 500 + i, 250 + i);
+        }
+        for (let k = 0; k < 5; k += 1) {
+          insert1m.run(pIfId, maintNow - 600 + k * 60, 9000 + k, 4500 + k);
+        }
+      }
+
+      // Single interface with 10,500 expired rows + 3 fresh rows to verify multi-batch boundary pruning
+      singleBulkIfId = Number(insertChunkIf.run(hostRow.id, 6000, 'Te1/0', now).lastInsertRowid);
+      for (let j = 0; j < 10_500; j += 1) {
+        insert1m.run(singleBulkIfId, maintNow - 49 * 3600 - j * 60, 777, 333);
+      }
+      for (let k = 0; k < 3; k += 1) {
+        insert1m.run(singleBulkIfId, maintNow - 300 + k * 60, 8888, 4444);
+      }
+    });
+    seedHourlyTx();
+
+    const setRollupStateStmt = db.prepare(
+      `INSERT INTO rollup_state (tier, last_bucket_ts, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(tier) DO UPDATE SET last_bucket_ts = excluded.last_bucket_ts`,
+    );
+    setRollupStateStmt.run('5m', maintNow - 600, now);
+    setRollupStateStmt.run('30m', maintNow - 5400, now);
+    setRollupStateStmt.run('2h', maintNow - 14400, now);
+    setRollupStateStmt.run('1d', maintNow - 2 * 86400, now);
+
+    let tickCount = 0;
+    let maxTickGapMs = 0;
+    let lastTickAt = Date.now();
+    const tickTimer = setInterval(() => {
+      const nowTick = Date.now();
+      maxTickGapMs = Math.max(maxTickGapMs, nowTick - lastTickAt);
+      lastTickAt = nowTick;
+      tickCount += 1;
+    }, 20);
+
+    let largeMaint;
+    try {
+      largeMaint = await runHourlyRollupsAndMaintenanceAsync(db, maintNow, {
+        chunkSize: 100,
+        chunkPauseMs: 15,
+        pruneBatchSize: 2000,
+        prunePauseMs: 20,
+        walCheckpointEveryBatches: 10,
+        walCheckpointTriggerBytes: 4 * 1024 * 1024,
+      });
+    } finally {
+      clearInterval(tickTimer);
+    }
+
+    assert.ok(
+      largeMaint.prunedRows >= 70_500,
+      `Expected >= 70,500 pruned rows across 21 interfaces, got ${largeMaint.prunedRows}`,
+    );
+    assert.ok(largeMaint.rolled30m >= 300, `Expected >= 300 30m buckets, got ${largeMaint.rolled30m}`);
+    assert.ok(largeMaint.rolled2h >= 150, `Expected >= 150 2h buckets, got ${largeMaint.rolled2h}`);
+    assert.ok(largeMaint.rolled1d >= 150, `Expected >= 150 1d buckets, got ${largeMaint.rolled1d}`);
+    assert.ok((largeMaint.rollupChunks ?? 0) >= 6, `Expected >= 6 rollup chunks, got ${largeMaint.rollupChunks}`);
+    assert.ok((largeMaint.pruneBatches ?? 0) >= 35, `Expected >= 35 prune batches, got ${largeMaint.pruneBatches}`);
+    assert.ok(
+      (largeMaint.passiveCheckpoints ?? 0) >= 3,
+      `Expected >= 3 passive WAL checkpoints during large prune, got ${largeMaint.passiveCheckpoints}`,
+    );
+    assert.ok((largeMaint.pausedMs ?? 0) >= 500, `Expected >= 500ms total chunk/prune pauses, got ${largeMaint.pausedMs}`);
+    assert.ok(tickCount >= 10, `Concurrent 20ms timer must fire >= 10 times during maintenance, got ${tickCount}`);
+    assert.ok(maxTickGapMs < 500, `Concurrent timer must not stall (>500ms); max gap was ${maxTickGapMs}ms`);
+    assert.ok(
+      getWalFileSizeBytes(db) < 128 * 1024 * 1024,
+      `WAL size must remain well under 128 MB, got ${getWalFileSizeBytes(db)} bytes`,
+    );
+
+    // Verify all expired rows deleted and all fresh rows preserved on multi-interface & single-interface targets
+    const cutoff1m = maintNow - 48 * 3600;
+    for (let i = 0; i < 20; i += 1) {
+      const pIfId = cascadeIfIds[i]!;
+      const expCount = (
+        db.prepare('SELECT COUNT(*) AS cnt FROM metrics_1m WHERE interface_id = ? AND ts < ?').get(pIfId, cutoff1m) as {
+          cnt: number;
+        }
+      ).cnt;
+      assert.equal(expCount, 0, `Interface ${pIfId} must have 0 expired rows`);
+      const freshCount = (
+        db.prepare('SELECT COUNT(*) AS cnt FROM metrics_1m WHERE interface_id = ? AND ts >= ?').get(pIfId, cutoff1m) as {
+          cnt: number;
+        }
+      ).cnt;
+      assert.equal(freshCount, 5, `Interface ${pIfId} must retain all 5 fresh rows`);
+    }
+    const singleExpCount = (
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM metrics_1m WHERE interface_id = ? AND ts < ?')
+        .get(singleBulkIfId, cutoff1m) as { cnt: number }
+    ).cnt;
+    assert.equal(singleExpCount, 0, 'Single bulk interface must have 0 expired rows');
+    const singleFreshCount = (
+      db
+        .prepare('SELECT COUNT(*) AS cnt FROM metrics_1m WHERE interface_id = ? AND ts >= ?')
+        .get(singleBulkIfId, cutoff1m) as { cnt: number }
+    ).cnt;
+    assert.equal(singleFreshCount, 3, 'Single bulk interface must retain all 3 fresh rows');
 
     console.log('Phase 2 worker verification PASSED:', {
       configSync: 'ok',

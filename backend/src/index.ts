@@ -1,5 +1,10 @@
 import { loadConfig } from './config.js';
-import { closeDb, createLiveDbProxy, openDatabase } from './db/connection.js';
+import {
+  applyStoredSqliteCacheSize,
+  closeDb,
+  createLiveDbProxy,
+  openDatabase,
+} from './db/connection.js';
 import { runMigrations } from './db/migrate.js';
 import { BackupService } from './db/backupService.js';
 import { seedInitialSuperadmin } from './auth/seed.js';
@@ -9,9 +14,10 @@ import { buildApp } from './app.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const db = openDatabase(config.dbPath);
+  const db = openDatabase(config.dbPath, config.runtimeTuning.sqliteCacheSizeMb);
 
   const migrationResult = runMigrations(db);
+  applyStoredSqliteCacheSize(db, config.runtimeTuning.sqliteCacheSizeMb);
   const seedResult = await seedInitialSuperadmin(db, config);
   const demoSeedResult = config.demoMode
     ? await seedDemoDataIfEmpty(db, config)

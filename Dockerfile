@@ -22,7 +22,10 @@ COPY shared shared
 COPY backend backend
 COPY frontend frontend
 
-RUN npm run build && npm prune --omit=dev
+RUN npm run build
+
+FROM builder AS prod-deps
+RUN npm prune --omit=dev
 
 # Stage 2: Minimal production runtime with fping + NET_RAW capability
 FROM node:22-bookworm-slim AS runtime
@@ -37,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV NODE_ENV=production \
   PORT=3000 \
-  NODE_OPTIONS="--max-old-space-size=512" \
+  NODE_OPTIONS="--max-old-space-size=768" \
   DB_PATH=/app/data/db/nettopo-rtg.sqlite \
   HOSTS_DIR=/app/data/hosts
 
@@ -45,7 +48,7 @@ WORKDIR /app
 
 COPY --chown=node:node --from=builder /app/package.json ./package.json
 COPY --chown=node:node --from=builder /app/CHANGELOG*.md ./
-COPY --chown=node:node --from=builder /app/node_modules ./node_modules
+COPY --chown=node:node --from=prod-deps /app/node_modules ./node_modules
 COPY --chown=node:node --from=builder /app/shared/package.json ./shared/package.json
 COPY --chown=node:node --from=builder /app/shared/dist ./shared/dist
 COPY --chown=node:node --from=builder /app/backend/package.json ./backend/package.json

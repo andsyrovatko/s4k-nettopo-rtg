@@ -358,8 +358,9 @@ export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
-  if (items.length === 0) {
+  if (items.length === 0 || signal?.aborted) {
     return [];
   }
   const results = new Array<R>(items.length);
@@ -367,7 +368,7 @@ export async function runWithConcurrency<T, R>(
   const workerCount = Math.max(1, Math.min(concurrency, items.length));
 
   const runners = Array.from({ length: workerCount }, async () => {
-    while (true) {
+    while (!signal?.aborted) {
       const idx = nextIndex;
       nextIndex += 1;
       if (idx >= items.length) {
@@ -378,5 +379,14 @@ export async function runWithConcurrency<T, R>(
   });
 
   await Promise.all(runners);
+  if (signal?.aborted) {
+    const completed: R[] = [];
+    for (let i = 0; i < results.length; i += 1) {
+      if (i in results) {
+        completed.push(results[i]!);
+      }
+    }
+    return completed;
+  }
   return results;
 }

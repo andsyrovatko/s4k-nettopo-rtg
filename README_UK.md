@@ -4,7 +4,7 @@
 
 ### Router Traffic Grapher
 
-![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.0--beta-emerald?style=for-the-badge)
+![Version](https://img.shields.io/badge/NetTopo%20RTG-v0.9.1--beta-emerald?style=for-the-badge)
 ![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)
 ![React](https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black)
 ![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
@@ -22,7 +22,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Повідомлення про публічну бета-версію (`v0.9.0-beta`):** NetTopo RTG активно розвивається. Завжди створюйте резервні копії `./data/db` та `./data/hosts` перед оновленням між бета-релізами.
+> **Повідомлення про публічну бета-версію (`v0.9.1-beta`):** NetTopo RTG активно розвивається. Завжди створюйте резервні копії `./data/db` та `./data/hosts` перед оновленням між бета-релізами.
 
 ---
 
@@ -53,7 +53,7 @@
 ### Багаторівневе сховище SQLite WAL і пошук
 - **Каскадна агрегація часових рядів:** Автоматичне згортання метрик на рівні `1m`, `5m`, `30m`, `2h` і `1d` у кластеризованих B-деревах `WITHOUT ROWID` з автоочищенням та `PRAGMA incremental_vacuum`.
 - **Повнотекстовий пошук портів:** Швидкий індекс `FTS5` (`trigram`) за описами портів і `ifAlias` (із `LIKE`-резервом для коротких запитів і повною підтримкою кирилиці).
-- **Оптимізація під 1024 МБ RAM:** Тюнінг SQLite WAL (`cache_size=-32768`, `mmap_size=0`, `synchronous=NORMAL`, `busy_timeout=5000`) і ліміт V8 `--max-old-space-size=512`.
+- **Оптимізація під 1536 МБ RAM:** Тюнінг SQLite WAL (`cache_size=-65536` типово / налаштовується `16–512` МБ, `temp_store=MEMORY`, `mmap_size=0`, `synchronous=NORMAL`, `wal_autocheckpoint=0` із керованими `PASSIVE`-чекпоїнтами кожні `2.5` хв і запобіжником `TRUNCATE > 128 МБ`, `busy_timeout=15000`), буфер коалесценції записів `metrics_1m` у RAM на `10–15` хв із відкладеним скиданням `interface_poll_state` (`5–8` хв) і живим об'єднаним читанням графіків без затримок, а також ліміт V8 `--max-old-space-size=768`.
 
 ### Інтерактивні графіки та навігація
 - **Canvas-графіки `uPlot`:** Плавна візуалізація з лінивим монтуванням (`IntersectionObserver`), синхронізованим перехрестям, виділенням діапазону для зуму, перемикачем оверлею піків `Max` і класичною легендою MRTG.
@@ -81,7 +81,7 @@ NetTopo RTG об'єднує статику React, REST API на Fastify, руш�
 | --- | --- | --- |
 | **ОС** | Linux x86_64 / ARM64 (Debian 12, Ubuntu 22.04/24.04) | Linux x86_64 (Debian 12 / Ubuntu 24.04 LTS) |
 | **vCPU** | 1 vCPU | 2+ vCPU |
-| **RAM** | 512 МБ | 1 024 МБ (ліміт контейнера в `compose.yaml`) |
+| **RAM** | 512 МБ (до 100 хостів) | 1 536 – 2 048 МБ (500+ хостів / OLT; дефолтний ліміт у `compose.yaml` — 1536M) |
 | **Диск** | 10 ГБ SSD | 20+ ГБ SSD (залежить від обсягу бази та бекапів) |
 | **ПЗ** | Docker Engine 24+ та Docker Compose v2 | Docker Engine 26+ та Docker Compose v2 |
 

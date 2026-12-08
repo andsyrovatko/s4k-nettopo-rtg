@@ -16,13 +16,16 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  parseDurationIntervalSec,
+  DISK_IO_PROFILE_PRESETS,
+  resolveDiskIoProfile,
   validatePasswordPolicy,
   type BackupConfigDto,
   type BackupFileDto,
   type BlockedIpDto,
+  type DiskIoProfile,
   type LanguageCode,
   type NotificationSettingsDto,
+  type RuntimeTuningSettingsDto,
   type SecuritySettingsDto,
   type ThemeMode,
 } from '@nettopo-rtg/shared';
@@ -67,9 +70,19 @@ export function SettingsPage() {
   const [regexMsg, setRegexMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [savingRegex, setSavingRegex] = useState(false);
 
-  const [rediscoveryInterval, setRediscoveryInterval] = useState('1h');
-  const [rediscoveryMsg, setRediscoveryMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [savingRediscovery, setSavingRediscovery] = useState(false);
+  const [runtimeTuning, setRuntimeTuning] = useState<RuntimeTuningSettingsDto>({
+    diskIoProfile: 'balanced_sata',
+    rollupChunkSize: 1500,
+    rollupChunkPauseMs: 50,
+    metricsFlushIntervalMinutes: 10,
+    sqliteCacheSizeMb: 64,
+    autoRediscoveryIntervalHours: 12,
+    autoRediscoveryConcurrency: 2,
+    snmpBackoffThreshold: 3,
+    snmpBackoffMinutes: 5,
+  });
+  const [runtimeTuningMsg, setRuntimeTuningMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingRuntimeTuning, setSavingRuntimeTuning] = useState(false);
 
   const [staleRetentionDays, setStaleRetentionDays] = useState(30);
   const [staleRetentionMsg, setStaleRetentionMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -81,6 +94,7 @@ export function SettingsPage() {
     lockoutDurationMinutes: 60,
     attemptResetMinutes: 15,
     alertAfterAttempt: 3,
+    userLockoutEnabled: true,
     ipWhitelist: [],
     ipBlacklist: [],
   });
@@ -152,8 +166,8 @@ export function SettingsPage() {
     void settingsApi.getIgnoredInterfaces().then((res) => {
       setPatterns(res.patterns);
     });
-    void settingsApi.getAutoRediscovery().then((res) => {
-      setRediscoveryInterval(res.interval);
+    void settingsApi.getRuntimeTuning().then((res) => {
+      setRuntimeTuning(res.settings);
     });
     void settingsApi.getStaleRetention().then((res) => {
       setStaleRetentionDays(res.days);
@@ -284,29 +298,54 @@ export function SettingsPage() {
     }
   };
 
-  const handleSaveRediscovery = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = rediscoveryInterval.trim();
-    if (parseDurationIntervalSec(trimmed) === null) {
-      setRediscoveryMsg({
-        ok: false,
-        text: t('settings.autoRediscovery.invalid'),
-      });
+  const handleDiskIoProfileChange = (profile: DiskIoProfile) => {
+    if (profile === 'custom') {
+      setRuntimeTuning((prev) => ({ ...prev, diskIoProfile: 'custom' }));
       return;
     }
-    setRediscoveryMsg(null);
-    setSavingRediscovery(true);
+    const preset = DISK_IO_PROFILE_PRESETS[profile];
+    setRuntimeTuning((prev) => ({
+      ...prev,
+      diskIoProfile: profile,
+      rollupChunkSize: preset.rollupChunkSize,
+      rollupChunkPauseMs: preset.rollupChunkPauseMs,
+      metricsFlushIntervalMinutes: preset.metricsFlushIntervalMinutes,
+    }));
+  };
+
+  const handleRollupTuningFieldChange = (
+    field: 'rollupChunkSize' | 'rollupChunkPauseMs' | 'metricsFlushIntervalMinutes',
+    value: number,
+  ) => {
+    setRuntimeTuning((prev) => {
+      const nextChunkSize = field === 'rollupChunkSize' ? value : prev.rollupChunkSize;
+      const nextChunkPause = field === 'rollupChunkPauseMs' ? value : prev.rollupChunkPauseMs;
+      const nextFlushMinutes =
+        field === 'metricsFlushIntervalMinutes' ? value : prev.metricsFlushIntervalMinutes;
+      return {
+        ...prev,
+        [field]: value,
+        diskIoProfile: resolveDiskIoProfile(nextChunkSize, nextChunkPause, nextFlushMinutes),
+      };
+    });
+  };
+
+  const handleSaveRuntimeTuning = async (e: FormEvent) => {
+    e.preventDefault();
+    if (isDemoMode) return;
+    setRuntimeTuningMsg(null);
+    setSavingRuntimeTuning(true);
     try {
-      const res = await settingsApi.saveAutoRediscovery(trimmed);
-      setRediscoveryInterval(res.interval);
-      setRediscoveryMsg({ ok: true, text: t('settings.autoRediscovery.saved') });
+      const res = await settingsApi.saveRuntimeTuning(runtimeTuning);
+      setRuntimeTuning(res.settings);
+      setRuntimeTuningMsg({ ok: true, text: t('settings.runtimeTuning.saved') });
     } catch (err) {
-      setRediscoveryMsg({
+      setRuntimeTuningMsg({
         ok: false,
         text: err instanceof Error ? err.message : t('common.error'),
       });
     } finally {
-      setSavingRediscovery(false);
+      setSavingRuntimeTuning(false);
     }
   };
 
@@ -872,49 +911,236 @@ export function SettingsPage() {
         <section className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
           <div>
             <h2 className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-              {t('settings.autoRediscovery.title')}
+              {t('settings.runtimeTuning.title')}
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              {t('settings.autoRediscovery.description')}
+              {t('settings.runtimeTuning.description')}
             </p>
           </div>
 
-          <form onSubmit={(e) => void handleSaveRediscovery(e)} className="space-y-3 max-w-sm">
-            <div>
-              <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                {t('settings.autoRediscovery.label')}
-              </label>
-              <input
-                type="text"
-                value={rediscoveryInterval}
-                onChange={(e) => setRediscoveryInterval(e.target.value)}
-                placeholder="1h"
-                className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
-              />
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                {t('settings.autoRediscovery.hint')}
-              </p>
-            </div>
+          {isDemoMode && (
+            <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 rounded-md px-3 py-2">
+              {t('demo.runtimeTuningDisabledNotice')}
+            </p>
+          )}
 
-            {rediscoveryMsg && (
-              <p
-                className={`text-xs ${
-                  rediscoveryMsg.ok
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-red-600 dark:text-red-400'
-                }`}
-              >
-                {rediscoveryMsg.text}
-              </p>
-            )}
-
-            <button
-              type="submit"
-              disabled={savingRediscovery}
-              className="rounded bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 text-xs font-medium disabled:opacity-50"
+          <form onSubmit={(e) => void handleSaveRuntimeTuning(e)} className="space-y-4">
+            <fieldset
+              disabled={isDemoMode}
+              title={isDemoMode ? t('demo.actionDisabledTooltip') : undefined}
+              className="space-y-4 disabled:opacity-65"
             >
-              {t('host.save')}
-            </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.diskIoProfile')}
+                  </label>
+                  <select
+                    value={runtimeTuning.diskIoProfile}
+                    onChange={(e) => handleDiskIoProfileChange(e.target.value as DiskIoProfile)}
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs"
+                  >
+                    <option value="balanced_sata">
+                      {t('settings.runtimeTuning.profileBalancedSata')}
+                    </option>
+                    <option value="fast_nvme">
+                      {t('settings.runtimeTuning.profileFastNvme')}
+                    </option>
+                    <option value="low_io">
+                      {t('settings.runtimeTuning.profileLowIo')}
+                    </option>
+                    <option value="custom">
+                      {t('settings.runtimeTuning.profileCustom')}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.sqliteCacheSizeMb')}
+                  </label>
+                  <input
+                    type="number"
+                    min={16}
+                    max={512}
+                    required
+                    value={runtimeTuning.sqliteCacheSizeMb}
+                    onChange={(e) =>
+                      setRuntimeTuning((prev) => ({
+                        ...prev,
+                        sqliteCacheSizeMb: Number.parseInt(e.target.value, 10) || 16,
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.rollupChunkSize')}
+                  </label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={10000}
+                    required
+                    value={runtimeTuning.rollupChunkSize}
+                    onChange={(e) =>
+                      handleRollupTuningFieldChange(
+                        'rollupChunkSize',
+                        Number.parseInt(e.target.value, 10) || 100,
+                      )
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.rollupChunkPauseMs')}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={2000}
+                    required
+                    value={runtimeTuning.rollupChunkPauseMs}
+                    onChange={(e) =>
+                      handleRollupTuningFieldChange(
+                        'rollupChunkPauseMs',
+                        Number.parseInt(e.target.value, 10) || 0,
+                      )
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.metricsFlushIntervalMinutes')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    required
+                    value={runtimeTuning.metricsFlushIntervalMinutes}
+                    onChange={(e) =>
+                      handleRollupTuningFieldChange(
+                        'metricsFlushIntervalMinutes',
+                        Number.parseInt(e.target.value, 10) || 10,
+                      )
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.autoRediscoveryIntervalHours')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={336}
+                    required
+                    value={runtimeTuning.autoRediscoveryIntervalHours}
+                    onChange={(e) =>
+                      setRuntimeTuning((prev) => ({
+                        ...prev,
+                        autoRediscoveryIntervalHours: Number.parseInt(e.target.value, 10) || 1,
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.autoRediscoveryConcurrency')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    required
+                    value={runtimeTuning.autoRediscoveryConcurrency}
+                    onChange={(e) =>
+                      setRuntimeTuning((prev) => ({
+                        ...prev,
+                        autoRediscoveryConcurrency: Number.parseInt(e.target.value, 10) || 1,
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.snmpBackoffThreshold')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    required
+                    value={runtimeTuning.snmpBackoffThreshold}
+                    onChange={(e) =>
+                      setRuntimeTuning((prev) => ({
+                        ...prev,
+                        snmpBackoffThreshold: Number.parseInt(e.target.value, 10) || 1,
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
+                    {t('settings.runtimeTuning.snmpBackoffMinutes')}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    required
+                    value={runtimeTuning.snmpBackoffMinutes}
+                    onChange={(e) =>
+                      setRuntimeTuning((prev) => ({
+                        ...prev,
+                        snmpBackoffMinutes: Number.parseInt(e.target.value, 10) || 0,
+                      }))
+                    }
+                    className="w-full rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {t('settings.runtimeTuning.hint')}
+              </p>
+
+              {runtimeTuningMsg && (
+                <p
+                  className={`text-xs ${
+                    runtimeTuningMsg.ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {runtimeTuningMsg.text}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={isDemoMode || savingRuntimeTuning}
+                title={isDemoMode ? t('demo.actionDisabledTooltip') : undefined}
+                className="rounded bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {t('host.save')}
+              </button>
+            </fieldset>
           </form>
         </section>
       )}
@@ -1074,6 +1300,26 @@ export function SettingsPage() {
                 />
               </div>
             </div>
+
+            <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={secSettings.userLockoutEnabled !== false}
+                onChange={(e) =>
+                  setSecSettings((prev) => ({
+                    ...prev,
+                    userLockoutEnabled: e.target.checked,
+                  }))
+                }
+                className="mt-0.5 rounded border-slate-300 dark:border-slate-700 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>
+                <span className="font-medium block">{t('settings.security.userLockoutEnabled')}</span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                  {t('settings.security.userLockoutEnabledHint')}
+                </span>
+              </span>
+            </label>
 
             <div className="space-y-2">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">

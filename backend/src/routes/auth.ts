@@ -119,8 +119,10 @@ export function registerAuthRoutes(
           recordSystemEvent(db, {
             eventType: 'ip_blocked',
             severity: 'warn',
-            message: `Fail2Ban blocked IP ${clientIp} after ${ipState.attempts}/${security.maxLoginAttempts} failed login attempts (tried "${username}")`,
+            message: `Fail2Ban blocked IP ${clientIp} after ${ipState.attempts}/${security.maxLoginAttempts} failed login attempts for non-existent username "${username}"`,
             details: {
+              blockType: 'ip',
+              userExists: false,
               ip: clientIp,
               username,
               attempts: ipState.attempts,
@@ -161,6 +163,7 @@ export function registerAuthRoutes(
             clientIp,
             attempt: ipState.attempts,
             maxAttempts: security.maxLoginAttempts,
+            targetType: 'ip',
             tsSec: now,
             branding: config.branding,
           });
@@ -182,9 +185,11 @@ export function registerAuthRoutes(
           timingSafeStringEqual(user.username.toLowerCase(), config.adminUser.toLowerCase()),
       );
       const isExempt = isRoot || user.lockout_exempt === 1;
+      const userLockoutEnabled = security.userLockoutEnabled !== false;
+      const skipUserLockout = !userLockoutEnabled || isExempt;
 
-      // Existing non-exempt user currently locked out
-      if (!isExempt && user.locked_until && user.locked_until > now) {
+      // Existing non-exempt user currently locked out (when user lockout is enabled)
+      if (!skipUserLockout && user.locked_until && user.locked_until > now) {
         const remainingMinutes = Math.max(1, Math.ceil((user.locked_until - now) / 60));
         const lockout: LoginLockoutMetaDto = {
           blocked: true,
@@ -217,7 +222,7 @@ export function registerAuthRoutes(
         const nextAttempts = baseAttempts + 1;
         const notifyConfig = getNotificationConfig(db);
 
-        if (isExempt) {
+        if (skipUserLockout) {
           db.prepare(
             `UPDATE users
              SET failed_login_attempts = ?, last_failed_login_at = ?, locked_until = NULL, updated_at = ?
@@ -230,6 +235,7 @@ export function registerAuthRoutes(
               clientIp,
               attempt: Math.min(nextAttempts, security.maxLoginAttempts),
               maxAttempts: security.maxLoginAttempts,
+              targetType: 'user',
               tsSec: now,
               branding: config.branding,
             });
@@ -251,8 +257,10 @@ export function registerAuthRoutes(
           recordSystemEvent(db, {
             eventType: 'user_locked',
             severity: 'warn',
-            message: `User "${user.username}" locked for ${security.lockoutDurationMinutes}m after ${nextAttempts}/${security.maxLoginAttempts} failed login attempts from ${clientIp}`,
+            message: `Existing user "${user.username}" locked for ${security.lockoutDurationMinutes}m after ${nextAttempts}/${security.maxLoginAttempts} failed login attempts from ${clientIp}`,
             details: {
+              blockType: 'user',
+              userExists: true,
               userId: user.id,
               username: user.username,
               ip: clientIp,
@@ -294,6 +302,7 @@ export function registerAuthRoutes(
             clientIp,
             attempt: nextAttempts,
             maxAttempts: security.maxLoginAttempts,
+            targetType: 'user',
             tsSec: now,
             branding: config.branding,
           });

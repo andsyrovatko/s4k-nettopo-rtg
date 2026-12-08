@@ -1,9 +1,11 @@
 import type { SqliteDatabase } from '../db/connection.js';
 import { recordSystemEvent } from '../db/queries/events.js';
 import { transitionHostStatusSpan } from '../db/queries/statusSpans.js';
+import type { PollWriteBuffer } from './writeBuffer.js';
 import {
   compileIgnoredRegexes,
   getIgnoredInterfacePatterns,
+  getRuntimeTuningSettings,
   matchesIgnoredPattern,
 } from '../db/queries/settings.js';
 import {
@@ -56,6 +58,7 @@ export interface PollHostRow {
   snmp_counter_bits: 32 | 64;
   poll_interval_sec: 30 | 60;
   last_discovery_at: number | null;
+  last_poll_error?: string | null;
 }
 
 export interface PollInterfaceRow {
@@ -114,6 +117,7 @@ export interface SnmpPollHostOptions {
   hostTimeoutMs?: number;
   pacingMs?: number;
   disableBulk?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface SnmpPollCycleOptions extends SnmpPollHostOptions {
@@ -121,16 +125,25 @@ export interface SnmpPollCycleOptions extends SnmpPollHostOptions {
   onHostEnd?: (hostId: number) => void;
   onuWalkTimeoutMs?: number;
   onuWalkIntervalMs?: number;
+  backoffThreshold?: number;
+  backoffMinutes?: number;
+  writeBuffer?: PollWriteBuffer;
 }
 
 export interface SnmpPollCycleResult {
   polledHosts: number;
   snmpEnabledHosts: number;
   failedSnmpHosts: number;
+  backedOffHosts?: number;
   samplesWritten: number;
   anomalies: number;
   durationMs: number;
   pendingDiscoveryHostIds: number[];
+}
+
+export interface HostSnmpBackoffState {
+  consecutiveTimeouts: number;
+  backoffUntilMs: number | null;
 }
 
 interface CachedHostCapabilities {
@@ -140,8 +153,15 @@ interface CachedHostCapabilities {
   prefer32BitIfIds: Set<number>;
 }
 
+interface InternalHostBackoffState {
+  configKey: string;
+  consecutiveTimeouts: number;
+  backoffUntilMs: number | null;
+}
+
 const ZERO_SAMPLE_EVENT_COOLDOWN_SEC = 3600;
 const hostCapabilitiesCache = new Map<number, CachedHostCapabilities>();
+const hostBackoffMap = new Map<number, InternalHostBackoffState>();
 const lastZeroSampleWarnAtSec = new Map<number, number>();
 const inFlightOnuWalkHosts = new Set<number>();
 const lastOnuWalkStartedAtMs = new Map<number, number>();
@@ -178,7 +198,32 @@ export function isBackgroundOnuWalkInFlight(hostId: number): boolean {
 }
 
 function buildHostConfigKey(host: PollHostRow): string {
-  return `${host.ip}|${host.snmp_version}|${host.snmp_counter_bits}`;
+  return `${host.ip}|${host.snmp_version}|${host.snmp_community}|${host.snmp_counter_bits}`;
+}
+
+export function isFullSnmpTimeoutOutcome(outcome: HostPollOutcome): boolean {
+  return (
+    outcome.polledInterfaces > 0 &&
+    outcome.samples.length === 0 &&
+    typeof outcome.error === 'string' &&
+    /timed?\s*out|RequestTimedOut/i.test(outcome.error)
+  );
+}
+
+export function getHostSnmpBackoffState(hostId: number): HostSnmpBackoffState {
+  const entry = hostBackoffMap.get(hostId);
+  return {
+    consecutiveTimeouts: entry?.consecutiveTimeouts ?? 0,
+    backoffUntilMs: entry?.backoffUntilMs ?? null,
+  };
+}
+
+export function resetHostSnmpBackoff(hostId?: number): void {
+  if (hostId !== undefined) {
+    hostBackoffMap.delete(hostId);
+    return;
+  }
+  hostBackoffMap.clear();
 }
 
 export function getHostSnmpCapabilities(hostId: number): HostSnmpCapabilities {
@@ -193,12 +238,14 @@ export function getHostSnmpCapabilities(hostId: number): HostSnmpCapabilities {
 export function clearHostSnmpCapabilities(hostId?: number): void {
   if (hostId !== undefined) {
     hostCapabilitiesCache.delete(hostId);
+    hostBackoffMap.delete(hostId);
     lastZeroSampleWarnAtSec.delete(hostId);
     inFlightOnuWalkHosts.delete(hostId);
     lastOnuWalkStartedAtMs.delete(hostId);
     return;
   }
   hostCapabilitiesCache.clear();
+  hostBackoffMap.clear();
   lastZeroSampleWarnAtSec.clear();
   inFlightOnuWalkHosts.clear();
   lastOnuWalkStartedAtMs.clear();
@@ -443,6 +490,7 @@ async function executeCounterBatch(
   smallBatch: boolean,
   includeUptime: boolean,
   isAborted: () => boolean = () => false,
+  signal?: AbortSignal,
 ): Promise<CounterBatchResult> {
   const inPrefix = bits === 64 ? OID_IF_HC_IN_OCTETS_64 : OID_IF_IN_OCTETS_32;
   const outPrefix = bits === 64 ? OID_IF_HC_OUT_OCTETS_64 : OID_IF_OUT_OCTETS_32;
@@ -531,23 +579,28 @@ async function executeCounterBatch(
   };
 
   const getConcurrency = smallBatch ? 1 : PER_HOST_GET_CONCURRENCY;
-  const nestedOutcomes = await runWithConcurrency(oidChunks, getConcurrency, async (chunk) => {
-    if (isAborted() || earlyStop) {
-      return [] as ChunkOutcome[];
-    }
-    const outcomes = await runChunkWithFallback(chunk);
-    const first = outcomes[0];
-    if (
-      outcomes.length === 1 &&
-      first?.status === 'rejected' &&
-      !uptimeSucceeded &&
-      !isBatchSizeSnmpError(first.reason) &&
-      !isCounterUnsupportedSnmpError(first.reason)
-    ) {
-      earlyStop = true;
-    }
-    return outcomes;
-  });
+  const nestedOutcomes = await runWithConcurrency(
+    oidChunks,
+    getConcurrency,
+    async (chunk) => {
+      if (isAborted() || earlyStop) {
+        return [] as ChunkOutcome[];
+      }
+      const outcomes = await runChunkWithFallback(chunk);
+      const first = outcomes[0];
+      if (
+        outcomes.length === 1 &&
+        first?.status === 'rejected' &&
+        !uptimeSucceeded &&
+        !isBatchSizeSnmpError(first.reason) &&
+        !isCounterUnsupportedSnmpError(first.reason)
+      ) {
+        earlyStop = true;
+      }
+      return outcomes;
+    },
+    signal,
+  );
   const chunkOutcomes = nestedOutcomes.flat();
 
   const varbindMap = new Map<string, SnmpVarbind>();
@@ -644,6 +697,19 @@ export async function pollSingleHost(
   const pollTsMs = Date.now();
   const bucketTs = resolvePollBucketTs(scheduledSlotMs, host.poll_interval_sec, nominalMinuteTs);
 
+  if (options?.signal?.aborted) {
+    return {
+      hostId: host.id,
+      pollTsMs,
+      bucketTs,
+      sysUptimeTicks: null,
+      polledInterfaces: interfaces.length,
+      error: 'SNMP host poll aborted by slot watchdog',
+      anomalies: 0,
+      samples: [],
+    };
+  }
+
   if (interfaces.length === 0) {
     return {
       hostId: host.id,
@@ -679,8 +745,8 @@ export async function pollSingleHost(
     }
   };
 
-  let aborted = false;
-  const isAborted = (): boolean => aborted;
+  let aborted = Boolean(options?.signal?.aborted);
+  const isAborted = (): boolean => aborted || Boolean(options?.signal?.aborted);
   let hostTimeoutTimer: NodeJS.Timeout | null = null;
   const bulkPacingMs =
     options?.pacingMs ?? (isLargeOlt ? LARGE_OLT_BULK_PACING_MS : 0);
@@ -798,6 +864,7 @@ export async function pollSingleHost(
           useSmallBatch,
           bulk.sysUptimeTicks === null && includeUptime,
           isAborted,
+          options?.signal,
         );
         if (getFallback.sysUptimeTicks === null && bulk.sysUptimeTicks !== null) {
           getFallback.sysUptimeTicks = bulk.sysUptimeTicks;
@@ -814,6 +881,7 @@ export async function pollSingleHost(
       useSmallBatch,
       includeUptime,
       isAborted,
+      options?.signal,
     );
   };
 
@@ -973,8 +1041,38 @@ export async function pollSingleHost(
     }, effectiveHostTimeoutMs);
   });
 
+  let onSignalAbort: (() => void) | null = null;
+  const signal = options?.signal;
+  const abortPromise = signal
+    ? new Promise<HostPollOutcome>((resolve) => {
+        onSignalAbort = () => {
+          aborted = true;
+          safeCloseTransport();
+          resolve({
+            hostId: host.id,
+            pollTsMs,
+            bucketTs,
+            sysUptimeTicks: null,
+            polledInterfaces: interfaces.length,
+            error: 'SNMP host poll aborted by slot watchdog',
+            anomalies: 0,
+            samples: [],
+          });
+        };
+        if (signal.aborted) {
+          onSignalAbort();
+          return;
+        }
+        signal.addEventListener('abort', onSignalAbort, { once: true });
+      })
+    : null;
+
   try {
-    return await Promise.race([runPollWork(), timeoutPromise]);
+    const racers: Array<Promise<HostPollOutcome>> = [runPollWork(), timeoutPromise];
+    if (abortPromise) {
+      racers.push(abortPromise);
+    }
+    return await Promise.race(racers);
   } catch (err) {
     return {
       hostId: host.id,
@@ -988,6 +1086,9 @@ export async function pollSingleHost(
     };
   } finally {
     aborted = true;
+    if (signal && onSignalAbort) {
+      signal.removeEventListener('abort', onSignalAbort);
+    }
     if (hostTimeoutTimer) {
       clearTimeout(hostTimeoutTimer);
       hostTimeoutTimer = null;
@@ -1004,6 +1105,7 @@ async function runBackgroundOnuWalk(
   nominalMinuteTs: number,
   transportFactory: SnmpPollTransportFactory,
   onuWalkTimeoutMs: number,
+  writeBuffer?: PollWriteBuffer,
 ): Promise<void> {
   try {
     const outcome = await pollSingleHost(
@@ -1019,6 +1121,28 @@ async function runBackgroundOnuWalk(
     );
 
     if (outcome.samples.length === 0) {
+      return;
+    }
+
+    if (writeBuffer) {
+      for (const sample of outcome.samples) {
+        if (sample.inBps !== null && sample.outBps !== null) {
+          const buckets = computeOnuBackfillBucketTs(outcome.bucketTs, sample.deltaSec);
+          writeBuffer.enqueueMetric(sample.interfaceId, buckets[0]!, sample.inBps, sample.outBps, false);
+          for (let i = 1; i < buckets.length; i += 1) {
+            writeBuffer.enqueueMetric(sample.interfaceId, buckets[i]!, sample.inBps, sample.outBps, true);
+          }
+        }
+        writeBuffer.enqueuePollState({
+          interfaceId: sample.interfaceId,
+          lastPollTsMs: outcome.pollTsMs,
+          lastSysUptimeTicks: outcome.sysUptimeTicks,
+          lastInOctets: sample.inOctets,
+          lastOutOctets: sample.outOctets,
+          lastInBps: sample.inBps ?? -1,
+          lastOutBps: sample.outBps ?? -1,
+        });
+      }
       return;
     }
 
@@ -1104,7 +1228,7 @@ export async function runSnmpPoll(
   const startedAt = Date.now();
   const effectiveScheduledSlotMs = scheduledSlotMs ?? startedAt;
   const effectiveNominalMinuteTs = nominalMinuteTs ?? Math.floor(effectiveScheduledSlotMs / 60_000) * 60;
-  if (upHostIds.length === 0) {
+  if (upHostIds.length === 0 || options?.signal?.aborted) {
     return {
       polledHosts: 0,
       snmpEnabledHosts: 0,
@@ -1122,7 +1246,8 @@ export async function runSnmpPoll(
 
   const hosts = db
     .prepare(
-      `SELECT id, hostname, ip, snmp_version, snmp_community, snmp_counter_bits, poll_interval_sec, last_discovery_at
+      `SELECT id, hostname, ip, snmp_version, snmp_community, snmp_counter_bits,
+              poll_interval_sec, last_discovery_at, last_poll_error
        FROM hosts
        WHERE is_archived = 0 AND status = 'UP' AND id IN (${placeholders}) ${intervalClause}`,
     )
@@ -1161,15 +1286,68 @@ export async function runSnmpPoll(
   `);
 
   const ignoredRegexes = compileIgnoredRegexes(getIgnoredInterfacePatterns(db));
+  const runtimeTuning =
+    options?.backoffThreshold === undefined || options?.backoffMinutes === undefined
+      ? getRuntimeTuningSettings(db)
+      : null;
+  const backoffThreshold = Math.max(
+    1,
+    Math.trunc(options?.backoffThreshold ?? runtimeTuning!.snmpBackoffThreshold),
+  );
+  const backoffMinutes = Math.max(
+    0,
+    Math.trunc(options?.backoffMinutes ?? runtimeTuning!.snmpBackoffMinutes),
+  );
 
   const onuWalkIntervalMs = options?.onuWalkIntervalMs ?? ONU_WALK_INTERVAL_MS;
   const onuWalkTimeoutMs = options?.onuWalkTimeoutMs ?? ONU_WALK_TIMEOUT_MS;
+  const pollRefMs = effectiveScheduledSlotMs;
   const nowMs = Date.now();
 
-  const targets = hosts.map((host) => {
-    const allVisible = (selectInterfaces.all(host.id) as PollInterfaceRow[]).filter(
+  let backedOffHosts = 0;
+  const activeTargets: Array<{
+    host: PollHostRow;
+    interfaces: PollInterfaceRow[];
+    disableBulk?: boolean;
+  }> = [];
+
+  const writeBuffer = options?.writeBuffer;
+
+  for (const host of hosts) {
+    const rawVisible = (selectInterfaces.all(host.id) as PollInterfaceRow[]).filter(
       (iface) => !matchesIgnoredPattern(iface.if_name, iface.if_descr, ignoredRegexes),
     );
+    const allVisible = writeBuffer
+      ? rawVisible.map((iface) => {
+          const memState = writeBuffer.getPollState(iface.interface_id);
+          if (!memState) return iface;
+          return {
+            ...iface,
+            last_poll_ts_ms: memState.lastPollTsMs,
+            last_sys_uptime_ticks: memState.lastSysUptimeTicks,
+            last_in_octets: memState.lastInOctets,
+            last_out_octets: memState.lastOutOctets,
+          };
+        })
+      : rawVisible;
+
+    const configKey = buildHostConfigKey(host);
+    const existingBackoff = hostBackoffMap.get(host.id);
+    if (existingBackoff && existingBackoff.configKey !== configKey) {
+      hostBackoffMap.delete(host.id);
+    }
+
+    const activeBackoff = hostBackoffMap.get(host.id);
+    if (
+      backoffMinutes > 0 &&
+      allVisible.length > 0 &&
+      activeBackoff?.backoffUntilMs !== null &&
+      activeBackoff?.backoffUntilMs !== undefined &&
+      pollRefMs < activeBackoff.backoffUntilMs
+    ) {
+      backedOffHosts += 1;
+      continue;
+    }
 
     if (allVisible.length > HEAVY_OLT_INTERFACE_THRESHOLD) {
       const physical = allVisible.filter((iface) => !isVirtualOnuInterface(iface));
@@ -1187,93 +1365,64 @@ export async function runSnmpPoll(
             effectiveNominalMinuteTs,
             transportFactory,
             onuWalkTimeoutMs,
+            writeBuffer,
           );
         }
-        return {
+        activeTargets.push({
           host,
           interfaces: physical,
           disableBulk: true,
-        };
+        });
+        continue;
       }
     }
 
-    return {
+    activeTargets.push({
       host,
       interfaces: allVisible,
       disableBulk: options?.disableBulk,
+    });
+  }
+
+  const outcomes = await runWithConcurrency(
+    activeTargets,
+    concurrency,
+    async (target) => {
+      options?.onHostStart?.(target.host);
+      try {
+        return await pollSingleHost(
+          target.host,
+          target.interfaces,
+          effectiveScheduledSlotMs,
+          effectiveNominalMinuteTs,
+          transportFactory,
+          {
+            slot: options?.slot,
+            hostTimeoutMs: options?.hostTimeoutMs,
+            pacingMs: options?.pacingMs,
+            disableBulk: target.disableBulk,
+            signal: options?.signal,
+          },
+        );
+      } finally {
+        options?.onHostEnd?.(target.host.id);
+      }
+    },
+    options?.signal,
+  );
+
+  if (options?.signal?.aborted) {
+    return {
+      polledHosts: outcomes.length,
+      snmpEnabledHosts: activeTargets.filter((t) => t.interfaces.length > 0).length,
+      failedSnmpHosts: 0,
+      backedOffHosts,
+      samplesWritten: 0,
+      anomalies: 0,
+      durationMs: Date.now() - startedAt,
+      pendingDiscoveryHostIds,
     };
-  });
-
-  const outcomes = await runWithConcurrency(targets, concurrency, async (target) => {
-    options?.onHostStart?.(target.host);
-    try {
-      return await pollSingleHost(
-        target.host,
-        target.interfaces,
-        effectiveScheduledSlotMs,
-        effectiveNominalMinuteTs,
-        transportFactory,
-        {
-          slot: options?.slot,
-          hostTimeoutMs: options?.hostTimeoutMs,
-          pacingMs: options?.pacingMs,
-          disableBulk: target.disableBulk,
-        },
-      );
-    } finally {
-      options?.onHostEnd?.(target.host.id);
-    }
-  });
-
-  const insertMetric = db.prepare(`
-    INSERT INTO metrics_1m (interface_id, ts, in_bps, out_bps)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(interface_id, ts) DO UPDATE SET
-      in_bps = excluded.in_bps,
-      out_bps = excluded.out_bps
-  `);
-
-  const upsertState = db.prepare(`
-    INSERT INTO interface_poll_state (
-      interface_id, last_poll_ts_ms, last_sys_uptime_ticks,
-      last_in_octets, last_out_octets, last_in_bps, last_out_bps
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(interface_id) DO UPDATE SET
-      last_poll_ts_ms = excluded.last_poll_ts_ms,
-      last_sys_uptime_ticks = excluded.last_sys_uptime_ticks,
-      last_in_octets = excluded.last_in_octets,
-      last_out_octets = excluded.last_out_octets,
-      last_in_bps = CASE WHEN excluded.last_in_bps >= 0 THEN excluded.last_in_bps ELSE interface_poll_state.last_in_bps END,
-      last_out_bps = CASE WHEN excluded.last_out_bps >= 0 THEN excluded.last_out_bps ELSE interface_poll_state.last_out_bps END
-  `);
-
-  const updateHostSuccess = db.prepare(`
-    UPDATE hosts SET
-      sys_uptime_ticks = COALESCE(?, sys_uptime_ticks),
-      sys_uptime_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE sys_uptime_updated_at END,
-      last_poll_at = ?,
-      last_poll_error = CASE WHEN ? = 1 THEN NULL ELSE last_poll_error END,
-      updated_at = ?
-    WHERE id = ?
-  `);
-
-  const updateHostError = db.prepare(`
-    UPDATE hosts SET
-      last_poll_at = ?,
-      last_poll_error = ?,
-      updated_at = ?
-    WHERE id = ?
-  `);
-
-  const updateHostZeroSamples = db.prepare(`
-    UPDATE hosts SET
-      sys_uptime_ticks = COALESCE(?, sys_uptime_ticks),
-      sys_uptime_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE sys_uptime_updated_at END,
-      last_poll_at = ?,
-      last_poll_error = ?,
-      updated_at = ?
-    WHERE id = ?
-  `);
+  }
 
   let samplesWritten = 0;
   let totalAnomalies = 0;
@@ -1291,17 +1440,25 @@ export async function runSnmpPoll(
     nowSec: number;
   }> = [];
 
-  const commitTx = db.transaction(() => {
+  if (writeBuffer) {
     for (const outcome of outcomes) {
       const nowSec = Math.floor(outcome.pollTsMs / 1000);
       totalAnomalies += outcome.anomalies;
+      const host = hostById.get(outcome.hostId);
+      const prevError = host?.last_poll_error ?? null;
 
       if (outcome.error) {
         hostsWithErrors += 1;
-        updateHostError.run(nowSec, outcome.error, nowSec, outcome.hostId);
-        transitionHostStatusSpan(db, outcome.hostId, 'snmp_down', nowSec);
+        if (prevError !== outcome.error) {
+          writeBuffer.enqueueHostPollError(outcome.hostId, outcome.error, nowSec);
+        }
+        writeBuffer.enqueueHostVolatile({
+          hostId: outcome.hostId,
+          lastPollAt: nowSec,
+          updatedAt: nowSec,
+        });
+        writeBuffer.recordHostSpanState(outcome.hostId, 'snmp_down', nowSec);
         if (outcome.polledInterfaces > 0) {
-          const host = hostById.get(outcome.hostId);
           zeroSampleWarnings.push({
             hostId: outcome.hostId,
             hostname: host?.hostname ?? `host#${outcome.hostId}`,
@@ -1318,17 +1475,17 @@ export async function runSnmpPoll(
         const reason = 'SNMP poll returned 0 valid port metric samples';
         hostsWithZeroSamples += 1;
         hostsWithZeroSamplesOnPolled += 1;
-        updateHostZeroSamples.run(
-          outcome.sysUptimeTicks,
-          outcome.sysUptimeTicks,
-          nowSec,
-          nowSec,
-          reason,
-          nowSec,
-          outcome.hostId,
-        );
-        transitionHostStatusSpan(db, outcome.hostId, 'snmp_down', nowSec);
-        const host = hostById.get(outcome.hostId);
+        if (prevError !== reason) {
+          writeBuffer.enqueueHostPollError(outcome.hostId, reason, nowSec);
+        }
+        writeBuffer.enqueueHostVolatile({
+          hostId: outcome.hostId,
+          lastPollAt: nowSec,
+          sysUptimeTicks: outcome.sysUptimeTicks,
+          sysUptimeUpdatedAt: outcome.sysUptimeTicks !== null ? nowSec : undefined,
+          updatedAt: nowSec,
+        });
+        writeBuffer.recordHostSpanState(outcome.hostId, 'snmp_down', nowSec);
         zeroSampleWarnings.push({
           hostId: outcome.hostId,
           hostname: host?.hostname ?? `host#${outcome.hostId}`,
@@ -1343,38 +1500,213 @@ export async function runSnmpPoll(
       if (outcome.samples.length === 0) {
         hostsWithZeroSamples += 1;
       } else {
-        transitionHostStatusSpan(db, outcome.hostId, 'up', nowSec);
+        writeBuffer.recordHostSpanState(outcome.hostId, 'up', nowSec);
+        if (prevError !== null) {
+          writeBuffer.enqueueHostPollError(outcome.hostId, null, nowSec);
+        }
       }
 
-      updateHostSuccess.run(
-        outcome.sysUptimeTicks,
-        outcome.sysUptimeTicks,
-        nowSec,
-        nowSec,
-        outcome.samples.length > 0 ? 1 : 0,
-        nowSec,
-        outcome.hostId,
-      );
+      writeBuffer.enqueueHostVolatile({
+        hostId: outcome.hostId,
+        lastPollAt: nowSec,
+        sysUptimeTicks: outcome.sysUptimeTicks,
+        sysUptimeUpdatedAt: outcome.sysUptimeTicks !== null ? nowSec : undefined,
+        updatedAt: nowSec,
+      });
 
       for (const sample of outcome.samples) {
         if (sample.inBps !== null && sample.outBps !== null) {
-          insertMetric.run(sample.interfaceId, outcome.bucketTs, sample.inBps, sample.outBps);
+          writeBuffer.enqueueMetric(sample.interfaceId, outcome.bucketTs, sample.inBps, sample.outBps, false);
           samplesWritten += 1;
         }
-        upsertState.run(
-          sample.interfaceId,
-          outcome.pollTsMs,
-          outcome.sysUptimeTicks,
-          sample.inOctets,
-          sample.outOctets,
-          sample.inBps ?? -1,
-          sample.outBps ?? -1,
-        );
+        writeBuffer.enqueuePollState({
+          interfaceId: sample.interfaceId,
+          lastPollTsMs: outcome.pollTsMs,
+          lastSysUptimeTicks: outcome.sysUptimeTicks,
+          lastInOctets: sample.inOctets,
+          lastOutOctets: sample.outOctets,
+          lastInBps: sample.inBps ?? -1,
+          lastOutBps: sample.outBps ?? -1,
+        });
       }
     }
-  });
+  } else {
+    const insertMetric = db.prepare(`
+      INSERT INTO metrics_1m (interface_id, ts, in_bps, out_bps)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(interface_id, ts) DO UPDATE SET
+        in_bps = excluded.in_bps,
+        out_bps = excluded.out_bps
+    `);
 
-  commitTx();
+    const upsertState = db.prepare(`
+      INSERT INTO interface_poll_state (
+        interface_id, last_poll_ts_ms, last_sys_uptime_ticks,
+        last_in_octets, last_out_octets, last_in_bps, last_out_bps
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(interface_id) DO UPDATE SET
+        last_poll_ts_ms = excluded.last_poll_ts_ms,
+        last_sys_uptime_ticks = excluded.last_sys_uptime_ticks,
+        last_in_octets = excluded.last_in_octets,
+        last_out_octets = excluded.last_out_octets,
+        last_in_bps = CASE WHEN excluded.last_in_bps >= 0 THEN excluded.last_in_bps ELSE interface_poll_state.last_in_bps END,
+        last_out_bps = CASE WHEN excluded.last_out_bps >= 0 THEN excluded.last_out_bps ELSE interface_poll_state.last_out_bps END
+    `);
+
+    const updateHostSuccess = db.prepare(`
+      UPDATE hosts SET
+        sys_uptime_ticks = COALESCE(?, sys_uptime_ticks),
+        sys_uptime_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE sys_uptime_updated_at END,
+        last_poll_at = ?,
+        last_poll_error = CASE WHEN ? = 1 THEN NULL ELSE last_poll_error END,
+        updated_at = ?
+      WHERE id = ?
+    `);
+
+    const updateHostError = db.prepare(`
+      UPDATE hosts SET
+        last_poll_at = ?,
+        last_poll_error = ?,
+        updated_at = ?
+      WHERE id = ?
+    `);
+
+    const updateHostZeroSamples = db.prepare(`
+      UPDATE hosts SET
+        sys_uptime_ticks = COALESCE(?, sys_uptime_ticks),
+        sys_uptime_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE sys_uptime_updated_at END,
+        last_poll_at = ?,
+        last_poll_error = ?,
+        updated_at = ?
+      WHERE id = ?
+    `);
+
+    const commitTx = db.transaction(() => {
+      for (const outcome of outcomes) {
+        const nowSec = Math.floor(outcome.pollTsMs / 1000);
+        totalAnomalies += outcome.anomalies;
+
+        if (outcome.error) {
+          hostsWithErrors += 1;
+          updateHostError.run(nowSec, outcome.error, nowSec, outcome.hostId);
+          transitionHostStatusSpan(db, outcome.hostId, 'snmp_down', nowSec);
+          if (outcome.polledInterfaces > 0) {
+            const host = hostById.get(outcome.hostId);
+            zeroSampleWarnings.push({
+              hostId: outcome.hostId,
+              hostname: host?.hostname ?? `host#${outcome.hostId}`,
+              ip: host?.ip ?? '',
+              polledInterfaces: outcome.polledInterfaces,
+              reason: outcome.error,
+              nowSec,
+            });
+          }
+          continue;
+        }
+
+        if (outcome.polledInterfaces > 0 && outcome.samples.length === 0) {
+          const reason = 'SNMP poll returned 0 valid port metric samples';
+          hostsWithZeroSamples += 1;
+          hostsWithZeroSamplesOnPolled += 1;
+          updateHostZeroSamples.run(
+            outcome.sysUptimeTicks,
+            outcome.sysUptimeTicks,
+            nowSec,
+            nowSec,
+            reason,
+            nowSec,
+            outcome.hostId,
+          );
+          transitionHostStatusSpan(db, outcome.hostId, 'snmp_down', nowSec);
+          const host = hostById.get(outcome.hostId);
+          zeroSampleWarnings.push({
+            hostId: outcome.hostId,
+            hostname: host?.hostname ?? `host#${outcome.hostId}`,
+            ip: host?.ip ?? '',
+            polledInterfaces: outcome.polledInterfaces,
+            reason,
+            nowSec,
+          });
+          continue;
+        }
+
+        if (outcome.samples.length === 0) {
+          hostsWithZeroSamples += 1;
+        } else {
+          transitionHostStatusSpan(db, outcome.hostId, 'up', nowSec);
+        }
+
+        updateHostSuccess.run(
+          outcome.sysUptimeTicks,
+          outcome.sysUptimeTicks,
+          nowSec,
+          nowSec,
+          outcome.samples.length > 0 ? 1 : 0,
+          nowSec,
+          outcome.hostId,
+        );
+
+        for (const sample of outcome.samples) {
+          if (sample.inBps !== null && sample.outBps !== null) {
+            insertMetric.run(sample.interfaceId, outcome.bucketTs, sample.inBps, sample.outBps);
+            samplesWritten += 1;
+          }
+          upsertState.run(
+            sample.interfaceId,
+            outcome.pollTsMs,
+            outcome.sysUptimeTicks,
+            sample.inOctets,
+            sample.outOctets,
+            sample.inBps ?? -1,
+            sample.outBps ?? -1,
+          );
+        }
+      }
+    });
+
+    commitTx();
+  }
+
+  for (const outcome of outcomes) {
+    const host = hostById.get(outcome.hostId);
+    if (!host || outcome.polledInterfaces === 0) {
+      continue;
+    }
+    const configKey = buildHostConfigKey(host);
+
+    if (outcome.samples.length > 0 || !outcome.error) {
+      hostBackoffMap.delete(outcome.hostId);
+      continue;
+    }
+
+    if (isFullSnmpTimeoutOutcome(outcome)) {
+      const prev = hostBackoffMap.get(outcome.hostId);
+      const consecutiveTimeouts = (prev && prev.configKey === configKey ? prev.consecutiveTimeouts : 0) + 1;
+      const shouldCooldown = backoffMinutes > 0 && consecutiveTimeouts >= backoffThreshold;
+      const backoffUntilMs = shouldCooldown ? pollRefMs + backoffMinutes * 60_000 : null;
+      hostBackoffMap.set(outcome.hostId, {
+        configKey,
+        consecutiveTimeouts,
+        backoffUntilMs,
+      });
+
+      if (shouldCooldown) {
+        workerLogger.warn(
+          {
+            phase: 'snmp_backoff',
+            hostId: host.id,
+            hostname: host.hostname ?? `host#${host.id}`,
+            ip: host.ip,
+            consecutiveTimeouts,
+            backoffMinutes,
+          },
+          `SNMP host entered cooldown for ${backoffMinutes}m after ${consecutiveTimeouts} consecutive full timeouts`,
+        );
+      }
+    } else {
+      hostBackoffMap.delete(outcome.hostId);
+    }
+  }
 
   for (const warn of zeroSampleWarnings) {
     const prevWarnAt = lastZeroSampleWarnAtSec.get(warn.hostId) ?? 0;
@@ -1422,7 +1754,7 @@ export async function runSnmpPoll(
     lastFullCycleCompletedAtSec = nowSec;
   }
 
-  const snmpEnabledHosts = targets.filter((t) => t.interfaces.length > 0).length;
+  const snmpEnabledHosts = activeTargets.filter((t) => t.interfaces.length > 0).length;
   const missedHosts = hostsWithErrors + hostsWithZeroSamplesOnPolled;
   if (durationMs > 55_000 || (snmpEnabledHosts > 0 && missedHosts / snmpEnabledHosts > 0.05)) {
     recordSystemEvent(db, {
@@ -1432,6 +1764,7 @@ export async function runSnmpPoll(
       details: {
         hostsTotal: hosts.length,
         snmpEnabledHosts,
+        backedOffHosts,
         hostsWithErrors,
         hostsWithZeroSamples,
         hostsWithZeroSamplesOnPolled,
@@ -1443,9 +1776,10 @@ export async function runSnmpPoll(
   }
 
   return {
-    polledHosts: hosts.length,
+    polledHosts: activeTargets.length,
     snmpEnabledHosts,
     failedSnmpHosts: missedHosts,
+    backedOffHosts,
     samplesWritten,
     anomalies: totalAnomalies,
     durationMs,

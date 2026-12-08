@@ -15,6 +15,7 @@ import type {
   NotificationSettingsDto,
   NotificationSettingsUpdateDto,
   PortWithHostDto,
+  RuntimeTuningSettingsDto,
   SearchMatchDto,
   SecuritySettingsDto,
   StartChartDto,
@@ -279,6 +280,13 @@ export const settingsApi = {
     apiFetch<{ days: number }>('/api/settings/stale-retention', {
       method: 'PUT',
       body: JSON.stringify({ days }),
+    }),
+  getRuntimeTuning: () =>
+    apiFetch<{ settings: RuntimeTuningSettingsDto }>('/api/settings/runtime-tuning'),
+  saveRuntimeTuning: (settings: Partial<RuntimeTuningSettingsDto>) =>
+    apiFetch<{ settings: RuntimeTuningSettingsDto }>('/api/settings/runtime-tuning', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
     }),
   getSecurity: () =>
     apiFetch<{ settings: SecuritySettingsDto; blockedIps: BlockedIpDto[] }>(

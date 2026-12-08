@@ -13,6 +13,7 @@ export interface DbPragmaSnapshot {
   cacheSize: number;
   mmapSize: number;
   autoVacuum: number;
+  walAutocheckpoint: number;
 }
 
 let activeDb: SqliteDatabase | null = null;
@@ -29,11 +30,46 @@ function enforceRestrictedFileMode(filePath: string): void {
   }
 }
 
+export function applySqliteCacheSizeMb(db: SqliteDatabase, cacheSizeMb: number): number {
+  const safeMb = Math.max(16, Math.min(512, Math.trunc(Number.isFinite(cacheSizeMb) ? cacheSizeMb : 64)));
+  const kb = safeMb * 1024;
+  db.pragma(`cache_size = -${kb}`);
+  return safeMb;
+}
+
+export function applyStoredSqliteCacheSize(db: SqliteDatabase, fallbackMb: number = 64): number {
+  let effectiveMb = fallbackMb;
+  try {
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'")
+      .get();
+    if (hasTable) {
+      const row = db
+        .prepare("SELECT value FROM app_settings WHERE key = 'runtime_tuning'")
+        .get() as { value: string } | undefined;
+      if (row) {
+        const parsed = JSON.parse(row.value) as { sqliteCacheSizeMb?: unknown };
+        if (
+          typeof parsed.sqliteCacheSizeMb === 'number' &&
+          Number.isInteger(parsed.sqliteCacheSizeMb) &&
+          parsed.sqliteCacheSizeMb >= 16 &&
+          parsed.sqliteCacheSizeMb <= 512
+        ) {
+          effectiveMb = parsed.sqliteCacheSizeMb;
+        }
+      }
+    }
+  } catch {
+    // Fallback cleanly if app_settings does not exist yet or JSON is invalid
+  }
+  return applySqliteCacheSizeMb(db, effectiveMb);
+}
+
 /**
  * Opens an SQLite connection and applies memory-bounded WAL PRAGMAs.
  * `auto_vacuum = INCREMENTAL` is applied first so newly created databases enable incremental vacuum.
  */
-export function openDatabase(dbPath: string): SqliteDatabase {
+export function openDatabase(dbPath: string, initialCacheSizeMb: number = 64): SqliteDatabase {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   }
@@ -45,9 +81,10 @@ export function openDatabase(dbPath: string): SqliteDatabase {
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');
   db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
+  db.pragma('busy_timeout = 15000');
   db.pragma('temp_store = MEMORY');
-  db.pragma('cache_size = -32768');
+  db.pragma('wal_autocheckpoint = 0');
+  applyStoredSqliteCacheSize(db, initialCacheSizeMb);
   db.pragma('mmap_size = 0');
 
   if (dbPath !== ':memory:') {
@@ -123,6 +160,18 @@ export function createLiveDbProxy(fallbackDb?: SqliteDatabase): SqliteDatabase {
   });
 }
 
+export function getWalFileSizeBytes(db: SqliteDatabase): number {
+  const dbName = (db as unknown as { name?: string }).name;
+  if (!dbName || dbName === ':memory:') {
+    return 0;
+  }
+  try {
+    return fs.statSync(`${dbName}-wal`).size;
+  } catch {
+    return 0;
+  }
+}
+
 export function readDbPragmas(db: SqliteDatabase): DbPragmaSnapshot {
   return {
     journalMode: String(db.pragma('journal_mode', { simple: true })),
@@ -133,5 +182,6 @@ export function readDbPragmas(db: SqliteDatabase): DbPragmaSnapshot {
     cacheSize: Number(db.pragma('cache_size', { simple: true })),
     mmapSize: Number(db.pragma('mmap_size', { simple: true })),
     autoVacuum: Number(db.pragma('auto_vacuum', { simple: true })),
+    walAutocheckpoint: Number(db.pragma('wal_autocheckpoint', { simple: true })),
   };
 }

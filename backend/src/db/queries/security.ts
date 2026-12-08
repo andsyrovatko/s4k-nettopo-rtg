@@ -17,6 +17,7 @@ export const DEFAULT_SECURITY_SETTINGS: SecuritySettingsDto = {
   lockoutDurationMinutes: 60,
   attemptResetMinutes: 15,
   alertAfterAttempt: 3,
+  userLockoutEnabled: true,
   ipWhitelist: [],
   ipBlacklist: [],
 };
@@ -79,6 +80,8 @@ export function getSecuritySettings(db: SqliteDatabase): SecuritySettingsDto {
         50,
         DEFAULT_SECURITY_SETTINGS.alertAfterAttempt,
       ),
+      userLockoutEnabled:
+        typeof parsed.userLockoutEnabled === 'boolean' ? parsed.userLockoutEnabled : true,
       ipWhitelist,
       ipBlacklist,
     };
@@ -147,6 +150,11 @@ export function validateAndSaveSecuritySettings(
     10080,
   );
   const alertAfterAttempt = requireBoundedInt(input.alertAfterAttempt, 'alertAfterAttempt', 1, 50);
+  const current = getSecuritySettings(db);
+  if (input.userLockoutEnabled !== undefined && typeof input.userLockoutEnabled !== 'boolean') {
+    throw new Error('userLockoutEnabled must be a boolean');
+  }
+  const userLockoutEnabled = input.userLockoutEnabled ?? current.userLockoutEnabled ?? true;
 
   const cleanedWhitelist = sanitizeIpList(input.ipWhitelist, 'ipWhitelist');
   const cleanedBlacklist =
@@ -157,6 +165,7 @@ export function validateAndSaveSecuritySettings(
     lockoutDurationMinutes,
     attemptResetMinutes,
     alertAfterAttempt,
+    userLockoutEnabled,
     ipWhitelist: cleanedWhitelist,
     ipBlacklist: cleanedBlacklist,
   };

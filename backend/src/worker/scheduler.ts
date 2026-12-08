@@ -1,5 +1,10 @@
-import type { SqliteDatabase } from '../db/connection.js';
-import { getAutoRediscoveryInterval, getStaleInterfaceRetentionDays } from '../db/queries/settings.js';
+import type { RuntimeTuningSettingsDto } from '@nettopo-rtg/shared';
+import { applySqliteCacheSizeMb, getWalFileSizeBytes, type SqliteDatabase } from '../db/connection.js';
+import {
+  getAutoRediscoveryInterval,
+  getRuntimeTuningSettings,
+  getStaleInterfaceRetentionDays,
+} from '../db/queries/settings.js';
 import { runDemoPollTick } from '../demo/demoData.js';
 import { getHostsDirSignature, syncHostConfigs, type ConfigSyncResult } from './configSync.js';
 import { runIcmpCheck } from './icmpChecker.js';
@@ -13,14 +18,114 @@ import {
 import {
   purgeStaleInterfacesAsync,
   runHourlyRollupsAndMaintenanceAsync,
-  runRollup5mAsync,
+  runRollup5mDetailedAsync,
 } from './rollupEngine.js';
-import type { WorkerTelemetry } from './ipc.js';
+import {
+  EVENT_STATE_FLUSH_INTERVAL_MS,
+  PollWriteBuffer,
+  resolveLazyStateFlushIntervalMs,
+} from './writeBuffer.js';
+import type { BufferedMetricsSnapshot, WorkerTelemetry } from './ipc.js';
 
 export const POLL_SLOT_COUNT = 12;
 export const POLL_SLOT_STEP_MS = 4_000;
 export const REDISCOVERY_CONCURRENCY = 2;
+export const WAL_CHECKPOINT_INTERVAL_MS = 150_000;
+export const WAL_TRUNCATE_THRESHOLD_BYTES = 128 * 1024 * 1024;
 const MINUTE_MS = 60_000;
+
+export interface ManagedWalCheckpointOptions {
+  truncateThresholdBytes?: number;
+  onBeforeTruncate?: () => void;
+  onAfterTruncate?: () => void;
+}
+
+export interface ManagedWalCheckpointResult {
+  mode: 'passive' | 'truncate';
+  walBytesBefore: number;
+  walBytesAfter: number;
+  durationMs: number;
+  busy: number;
+  log: number;
+  checkpointed: number;
+}
+
+export { getWalFileSizeBytes };
+
+export function runManagedWalCheckpoint(
+  db: SqliteDatabase,
+  options?: ManagedWalCheckpointOptions,
+): ManagedWalCheckpointResult {
+  const startedAt = Date.now();
+  const thresholdBytes = options?.truncateThresholdBytes ?? WAL_TRUNCATE_THRESHOLD_BYTES;
+  const walBytesBefore = getWalFileSizeBytes(db);
+
+  const rows = db.pragma('wal_checkpoint(PASSIVE)') as
+    | Array<{ busy?: number; log?: number; checkpointed?: number }>
+    | undefined;
+  const busy = rows?.[0]?.busy ?? 0;
+  const log = rows?.[0]?.log ?? 0;
+  const checkpointed = rows?.[0]?.checkpointed ?? 0;
+
+  const walBytesAfterPassive = getWalFileSizeBytes(db);
+  if (walBytesAfterPassive > thresholdBytes) {
+    options?.onBeforeTruncate?.();
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      options?.onAfterTruncate?.();
+    }
+    const walBytesFinal = getWalFileSizeBytes(db);
+    const durationMs = Date.now() - startedAt;
+    workerLogger.warn(
+      {
+        walBytesBefore,
+        walBytesAfterPassive,
+        walBytesFinal,
+        thresholdBytes,
+        durationMs,
+        busy,
+        log,
+        checkpointed,
+      },
+      `WAL size (${walBytesAfterPassive} bytes) exceeded threshold (${thresholdBytes} bytes); executed TRUNCATE safety valve (final ${walBytesFinal} bytes)`,
+    );
+    return {
+      mode: 'truncate',
+      walBytesBefore,
+      walBytesAfter: walBytesFinal,
+      durationMs,
+      busy,
+      log,
+      checkpointed,
+    };
+  }
+
+  const durationMs = Date.now() - startedAt;
+  if (durationMs > 1000) {
+    workerLogger.warn(
+      {
+        durationMs,
+        walBytesBefore,
+        walBytesAfter: walBytesAfterPassive,
+        busy,
+        log,
+        checkpointed,
+      },
+      `WAL checkpoint (PASSIVE) took ${durationMs}ms (>1000ms)`,
+    );
+  }
+
+  return {
+    mode: 'passive',
+    walBytesBefore,
+    walBytesAfter: walBytesAfterPassive,
+    durationMs,
+    busy,
+    log,
+    checkpointed,
+  };
+}
 
 export interface ScheduledPollSlot {
   slot: number;
@@ -63,6 +168,7 @@ export interface SchedulerConfig {
   slotWatchdogMs?: number;
   hostPollTimeoutMs?: number;
   icmpTimeoutMs?: number;
+  runtimeTuning?: Partial<RuntimeTuningSettingsDto>;
 }
 
 interface ActiveHostMarker {
@@ -129,18 +235,26 @@ export class PollerScheduler {
   private isSyncRunning = false;
   private readonly runningSlots = new Set<number>();
   private readonly slotActiveHosts = new Map<number, Map<number, ActiveHostMarker>>();
+  private readonly slotAbortControllers = new Map<number, AbortController>();
   private isRollup5mRunning = false;
   private isHourlyRunning = false;
   private isDiscoveryRunning = false;
   private isMaintenanceRunning = false;
+  private isWalTruncating = false;
+  private isFlushingBuffer = false;
   private pending5mRollup = false;
   private pendingWalCheckpoint = false;
   private pendingHourlyMaintenance = false;
   private pendingDailyStalePurge = false;
   private oldestPendingMaintenanceMs: number | null = null;
+  private lastFullRediscoveryAtMs = Date.now();
+  private lastMetricsFlushAtMs = Date.now();
+  private lastLazyFlushAtMs = Date.now();
+  private last5mRollupAtMs = Date.now();
   private lastHostsDirSignature = '';
   private activePromises = new Set<Promise<unknown>>();
   private readonly snmpSuccessTracker = new SnmpSuccessTracker();
+  private readonly writeBuffer: PollWriteBuffer;
 
   constructor(
     db: SqliteDatabase,
@@ -150,6 +264,7 @@ export class PollerScheduler {
     this.db = db;
     this.config = config;
     this.onTelemetry = onTelemetry;
+    this.writeBuffer = new PollWriteBuffer(db);
     const now = Math.floor(Date.now() / 1000);
     this.telemetry = {
       startedAt: now,
@@ -170,6 +285,18 @@ export class PollerScheduler {
     this.telemetry.snmpSuccessRate1h = summary.successRate;
     this.telemetry.snmpFailedPolls1h = summary.failedPolls;
     return { ...this.telemetry };
+  }
+
+  public getBufferedMetricsSnapshot(
+    interfaceIds: readonly number[],
+    fromTs: number,
+    toTs: number,
+  ): BufferedMetricsSnapshot {
+    return this.writeBuffer.getBufferedSnapshot(interfaceIds, fromTs, toTs);
+  }
+
+  public flushAllBufferedWrites(): ReturnType<PollWriteBuffer['flushAll']> {
+    return this.writeBuffer.flushAll(this.db);
   }
 
   private track<T>(promise: Promise<T>): Promise<T> {
@@ -226,13 +353,18 @@ export class PollerScheduler {
       await this.triggerSyncHosts();
 
       // Self-correcting clock-aligned 4s slot scheduling (12 slots in 0s..44s, 16s margin before :00s)
+      const startNowMs = Date.now();
+      this.lastFullRediscoveryAtMs = startNowMs;
+      this.lastMetricsFlushAtMs = startNowMs;
+      this.lastLazyFlushAtMs = startNowMs;
+      this.last5mRollupAtMs = startNowMs;
       this.scheduleNextPollSlot();
 
-      // 6h: SNMP interface rediscovery across all UP hosts
+      // 15s: event flush (errors/spans) + 10–15m coalesced metrics_1m flush + 5–8m lazy state flush
       this.timers.push(
         setInterval(() => {
-          void this.track(this.triggerDiscoverAll());
-        }, 6 * 60 * 60_000),
+          this.flushWriteBufferCycle();
+        }, EVENT_STATE_FLUSH_INTERVAL_MS),
       );
 
       // 24h: daily stale virtual interface cleanup (queued between poll cycles)
@@ -243,23 +375,29 @@ export class PollerScheduler {
       );
     }
 
-    // 5m: host config sync (in non-demo mode) + 5m rollup (queued between poll cycles)
+    // 5m: host config sync (in non-demo mode) + 5m rollup when aligned with metrics flush window
     this.timers.push(
       setInterval(() => {
         if (!this.config.demoMode) {
           void this.track(this.triggerSyncHosts());
         }
-        this.markPendingMaintenance('5m');
+        const tuning = this.getRuntimeTuning();
+        const rollupCadenceMs = this.config.demoMode
+          ? 5 * 60_000
+          : Math.max(5, tuning.metricsFlushIntervalMinutes) * 60_000;
+        if (Date.now() - this.last5mRollupAtMs >= rollupCadenceMs - 5_000) {
+          this.markPendingMaintenance('5m');
+        }
       }, 5 * 60_000),
     );
 
-    // 15m: periodic passive WAL checkpoint (queued between poll cycles)
+    // 2.5m: periodic passive WAL checkpoint + >128MB TRUNCATE safety valve (queued between poll cycles)
     this.timers.push(
       setInterval(() => {
         if (!this.stopped) {
           this.markPendingMaintenance('wal');
         }
-      }, 15 * 60_000),
+      }, WAL_CHECKPOINT_INTERVAL_MS),
     );
 
     // 1h: cascading 30m/2h/1d rollups + retention pruning + vacuum (queued between poll cycles)
@@ -278,7 +416,7 @@ export class PollerScheduler {
     );
   }
 
-  public async stop(timeoutMs: number = 4000): Promise<void> {
+  public async stop(timeoutMs: number = 2500): Promise<void> {
     this.stopped = true;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
@@ -289,11 +427,66 @@ export class PollerScheduler {
     }
     this.timers = [];
 
+    for (const controller of this.slotAbortControllers.values()) {
+      controller.abort(new Error('PollerScheduler shutting down'));
+    }
+
     if (this.activePromises.size > 0) {
       await Promise.race([
         Promise.allSettled(Array.from(this.activePromises)),
         new Promise((resolve) => setTimeout(resolve, timeoutMs)),
       ]);
+    }
+
+    if (!this.config.demoMode) {
+      try {
+        this.writeBuffer.flushAll(this.db);
+        this.runWalCheckpoint();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/database connection is not open/i.test(msg)) {
+          console.error('[pollerWorker] Final write buffer flush error:', err);
+        }
+      }
+    }
+  }
+
+  private flushWriteBufferCycle(): void {
+    if (this.stopped || this.isWalTruncating || this.isFlushingBuffer) {
+      return;
+    }
+    this.isFlushingBuffer = true;
+    try {
+      this.writeBuffer.flushEvents(this.db);
+      const nowMs = Date.now();
+      const tuning = this.getRuntimeTuning();
+      const metricsFlushMs = tuning.metricsFlushIntervalMinutes * 60_000;
+      const lazyStateFlushMs = resolveLazyStateFlushIntervalMs(tuning.metricsFlushIntervalMinutes);
+
+      const metricsDue = nowMs - this.lastMetricsFlushAtMs >= metricsFlushMs;
+      const lazyDue = nowMs - this.lastLazyFlushAtMs >= lazyStateFlushMs;
+
+      if (metricsDue) {
+        this.writeBuffer.flushMetrics(this.db, { includeLazyState: lazyDue });
+        this.lastMetricsFlushAtMs = nowMs;
+        if (lazyDue) {
+          this.lastLazyFlushAtMs = nowMs;
+        }
+        this.markPendingMaintenance('wal');
+        if (nowMs - this.last5mRollupAtMs >= 5 * 60_000 - 5_000) {
+          this.markPendingMaintenance('5m');
+        }
+      } else if (lazyDue) {
+        this.writeBuffer.flushLazy(this.db);
+        this.lastLazyFlushAtMs = nowMs;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/database connection is not open/i.test(msg)) {
+        console.error('[pollerWorker] Write buffer flush error:', err);
+      }
+    } finally {
+      this.isFlushingBuffer = false;
     }
   }
 
@@ -389,7 +582,7 @@ export class PollerScheduler {
 
   public async runPollSlotWithWatchdog(
     slot: number,
-    work: (activeHosts: Map<number, ActiveHostMarker>) => Promise<void>,
+    work: (activeHosts: Map<number, ActiveHostMarker>, signal: AbortSignal) => Promise<void>,
   ): Promise<{ skipped: boolean; timedOut: boolean }> {
     if (this.stopped || this.runningSlots.has(slot)) {
       if (!this.stopped) {
@@ -404,8 +597,10 @@ export class PollerScheduler {
 
     const slotWatchdogMs = this.config.slotWatchdogMs ?? SLOT_WATCHDOG_TIMEOUT_MS;
     const activeHosts = new Map<number, ActiveHostMarker>();
+    const abortController = new AbortController();
     this.runningSlots.add(slot);
     this.slotActiveHosts.set(slot, activeHosts);
+    this.slotAbortControllers.set(slot, abortController);
 
     let released = false;
     let timedOut = false;
@@ -416,6 +611,7 @@ export class PollerScheduler {
       released = true;
       this.runningSlots.delete(slot);
       this.slotActiveHosts.delete(slot);
+      this.slotAbortControllers.delete(slot);
     };
 
     const watchdogPromise = new Promise<void>((resolve) => {
@@ -432,8 +628,9 @@ export class PollerScheduler {
             timeoutMs: slotWatchdogMs,
             stuckHosts,
           },
-          'Slot watchdog timeout exceeded; force-releasing slot lock',
+          'Slot watchdog timeout exceeded; aborting stuck poll work and releasing slot lock',
         );
+        abortController.abort(new Error(`Slot ${slot} watchdog timeout exceeded (${slotWatchdogMs}ms)`));
         releaseSlot();
         resolve();
       }, slotWatchdogMs);
@@ -441,9 +638,11 @@ export class PollerScheduler {
 
     const guardedWork = (async () => {
       try {
-        await work(activeHosts);
+        await work(activeHosts, abortController.signal);
       } catch (err) {
-        console.error(`[pollerWorker] Poll slot ${slot} error:`, err);
+        if (!abortController.signal.aborted) {
+          console.error(`[pollerWorker] Poll slot ${slot} error:`, err);
+        }
       }
     })();
 
@@ -459,8 +658,19 @@ export class PollerScheduler {
     }
   }
 
+  public reloadRuntimeTuning(): RuntimeTuningSettingsDto {
+    const tuning = getRuntimeTuningSettings(this.db, this.config.runtimeTuning);
+    applySqliteCacheSizeMb(this.db, tuning.sqliteCacheSizeMb);
+    return tuning;
+  }
+
+  private getRuntimeTuning(): RuntimeTuningSettingsDto {
+    return getRuntimeTuningSettings(this.db, this.config.runtimeTuning);
+  }
+
   private getRediscoveryConcurrency(): number {
-    return Math.max(1, Math.min(REDISCOVERY_CONCURRENCY, this.config.snmpConcurrency));
+    const tuning = this.getRuntimeTuning();
+    return Math.max(1, Math.min(tuning.autoRediscoveryConcurrency, this.config.snmpConcurrency));
   }
 
   public markPendingMaintenance(kind: '5m' | 'wal' | 'hourly' | 'daily'): void {
@@ -531,13 +741,17 @@ export class PollerScheduler {
 
   private runWalCheckpoint(): void {
     try {
-      const startedAt = Date.now();
-      this.db.pragma('wal_checkpoint(PASSIVE)');
-      const durationMs = Date.now() - startedAt;
-      if (durationMs > 1000) {
-        workerLogger.warn({ durationMs }, `WAL checkpoint (PASSIVE) took ${durationMs}ms (>1000ms)`);
-      }
+      runManagedWalCheckpoint(this.db, {
+        truncateThresholdBytes: WAL_TRUNCATE_THRESHOLD_BYTES,
+        onBeforeTruncate: () => {
+          this.isWalTruncating = true;
+        },
+        onAfterTruncate: () => {
+          this.isWalTruncating = false;
+        },
+      });
     } catch (err) {
+      this.isWalTruncating = false;
       console.error('[pollerWorker] WAL checkpoint error:', err);
     }
   }
@@ -546,23 +760,27 @@ export class PollerScheduler {
     if (this.stopped || this.isDiscoveryRunning) {
       return;
     }
+    const tuning = this.getRuntimeTuning();
     const { intervalSec } = getAutoRediscoveryInterval(this.db);
+    const effectiveIntervalSec = Math.max(intervalSec, tuning.autoRediscoveryIntervalHours * 3600);
     const nowSec = Math.floor(Date.now() / 1000);
+    const cutoffSec = nowSec - effectiveIntervalSec;
+    const concurrency = this.getRediscoveryConcurrency();
     const dueEmptyHosts = this.db
       .prepare(
         `SELECT h.id
          FROM hosts h
          WHERE h.is_archived = 0
            AND h.status = 'UP'
-           AND (h.last_discovery_at IS NULL OR (? - h.last_discovery_at) >= ?)
+           AND (h.last_discovery_at IS NULL OR h.last_discovery_at <= ?)
            AND NOT EXISTS (
              SELECT 1 FROM interfaces i
              WHERE i.host_id = h.id AND i.is_hidden = 0 AND i.is_stale = 0
            )
-         ORDER BY COALESCE(h.last_discovery_at, 0) ASC
-         LIMIT 2`,
+         ORDER BY h.last_discovery_at ASC
+         LIMIT ?`,
       )
-      .all(nowSec, intervalSec) as { id: number }[];
+      .all(cutoffSec, concurrency) as { id: number }[];
 
     if (dueEmptyHosts.length === 0) {
       return;
@@ -570,7 +788,6 @@ export class PollerScheduler {
 
     this.isDiscoveryRunning = true;
     const startedAt = Date.now();
-    const concurrency = this.getRediscoveryConcurrency();
     try {
       await discoverHostsBatch(
         this.db,
@@ -592,13 +809,17 @@ export class PollerScheduler {
   }
 
   private async runPollTick(slot: number, scheduledSlotMs: number, nominalMinuteTs: number): Promise<void> {
-    await this.runPollSlotWithWatchdog(slot, async (activeHosts) => {
+    await this.runPollSlotWithWatchdog(slot, async (activeHosts, signal) => {
       // Detect on-the-fly host config file edits once per minute (slot 0)
-      if (slot === 0) {
+      if (slot === 0 && !signal.aborted) {
         const currentSignature = getHostsDirSignature(this.config.hostsDir);
-        if (currentSignature !== this.lastHostsDirSignature && !this.stopped) {
+        if (currentSignature !== this.lastHostsDirSignature && !this.stopped && !signal.aborted) {
           await this.triggerSyncHosts();
         }
+      }
+
+      if (this.stopped || signal.aborted) {
+        return;
       }
 
       const slotHosts = this.db
@@ -614,7 +835,7 @@ export class PollerScheduler {
         )
         .all(slot, slot % 6) as Array<{ id: number; hostname: string; ip: string }>;
 
-      if (slotHosts.length > 0 && !this.stopped) {
+      if (slotHosts.length > 0 && !this.stopped && !signal.aborted) {
         const slotHostIds = slotHosts.map((h) => h.id);
         for (const h of slotHosts) {
           activeHosts.set(h.id, { hostId: h.id, hostname: h.hostname, ip: h.ip, phase: 'icmp' });
@@ -624,13 +845,15 @@ export class PollerScheduler {
           icmp = await runIcmpCheck(this.db, slotHostIds, {
             slot,
             timeoutMs: this.config.icmpTimeoutMs ?? ICMP_BATCH_TIMEOUT_MS,
+            signal,
+            writeBuffer: this.writeBuffer,
           });
         } finally {
           activeHosts.clear();
         }
         this.telemetry.lastPingDurationMs = icmp.durationMs;
 
-        if (!this.stopped && icmp.upHostIds.length > 0) {
+        if (!this.stopped && !signal.aborted && icmp.upHostIds.length > 0) {
           // Immediately discover any UP hosts in this slot that are still Pending discovery
           if (!this.isDiscoveryRunning) {
             const placeholders = icmp.upHostIds.map(() => '?').join(',');
@@ -640,7 +863,7 @@ export class PollerScheduler {
                  WHERE is_archived = 0 AND id IN (${placeholders}) AND last_discovery_at IS NULL`,
               )
               .all(...icmp.upHostIds) as { id: number }[];
-            if (pendingHosts.length > 0) {
+            if (pendingHosts.length > 0 && !this.stopped && !signal.aborted) {
               this.isDiscoveryRunning = true;
               try {
                 await discoverHostsBatch(
@@ -654,7 +877,8 @@ export class PollerScheduler {
             }
           }
 
-          if (!this.stopped) {
+          if (!this.stopped && !signal.aborted) {
+            const tuning = this.getRuntimeTuning();
             const snmpResult = await runSnmpPoll(
               this.db,
               icmp.upHostIds,
@@ -666,6 +890,10 @@ export class PollerScheduler {
               {
                 slot,
                 hostTimeoutMs: this.config.hostPollTimeoutMs,
+                backoffThreshold: tuning.snmpBackoffThreshold,
+                backoffMinutes: tuning.snmpBackoffMinutes,
+                signal,
+                writeBuffer: this.writeBuffer,
                 onHostStart: (host) => {
                   activeHosts.set(host.id, {
                     hostId: host.id,
@@ -703,7 +931,13 @@ export class PollerScheduler {
 
     // Isolate background auto-rediscovery to the inter-cycle window once per minute, outside the slot lock
     if (!this.stopped && isCycleEnd && !this.isDiscoveryRunning) {
-      void this.track(this.runPacedEmptyHostRediscovery());
+      const tuning = this.getRuntimeTuning();
+      if (Date.now() - this.lastFullRediscoveryAtMs >= tuning.autoRediscoveryIntervalHours * 3_600_000) {
+        this.lastFullRediscoveryAtMs = Date.now();
+        void this.track(this.triggerDiscoverAll());
+      } else {
+        void this.track(this.runPacedEmptyHostRediscovery());
+      }
     }
   }
 
@@ -714,11 +948,31 @@ export class PollerScheduler {
     this.isRollup5mRunning = true;
     const startedAt = Date.now();
     try {
-      const rolled5m = await runRollup5mAsync(this.db);
+      const tuning = this.getRuntimeTuning();
+      const stats = await runRollup5mDetailedAsync(this.db, Math.floor(Date.now() / 1000), {
+        chunkSize: tuning.rollupChunkSize,
+        chunkPauseMs: tuning.rollupChunkPauseMs,
+        shouldStop: () => this.stopped,
+        bufferedMetrics: this.writeBuffer.getBufferedMetricsMap(),
+      });
+      this.last5mRollupAtMs = Date.now();
       this.telemetry.lastRollup5mAt = Math.floor(Date.now() / 1000);
+      if (!this.stopped && this.runningSlots.size === 0 && getWalFileSizeBytes(this.db) > 32 * 1024 * 1024) {
+        this.runWalCheckpoint();
+      }
       const durationMs = Date.now() - startedAt;
-      if (durationMs > 1000) {
-        workerLogger.warn({ durationMs, rolled5m }, `5m rollup took ${durationMs}ms (>1000ms)`);
+      const activeMs = Math.max(0, durationMs - stats.pausedMs);
+      if (activeMs > 1000) {
+        workerLogger.warn(
+          {
+            durationMs,
+            activeMs,
+            pausedMs: stats.pausedMs,
+            chunks: stats.chunks,
+            rolled5m: stats.rolledBuckets,
+          },
+          `5m rollup active DB work took ${activeMs}ms (>1000ms; total ${durationMs}ms across ${stats.chunks} chunks)`,
+        );
       }
     } catch (err) {
       console.error('[pollerWorker] 5m rollup error:', err);
@@ -734,13 +988,29 @@ export class PollerScheduler {
     this.isHourlyRunning = true;
     const startedAt = Date.now();
     try {
-      const result = await runHourlyRollupsAndMaintenanceAsync(this.db);
-      this.telemetry.lastRollupHourlyAt = Math.floor(Date.now() / 1000);
-      const durationMs = Date.now() - startedAt;
-      if (durationMs > 1000) {
+      const tuning = this.getRuntimeTuning();
+      const result = await runHourlyRollupsAndMaintenanceAsync(
+        this.db,
+        Math.floor(Date.now() / 1000),
+        {
+          chunkSize: tuning.rollupChunkSize,
+          chunkPauseMs: tuning.rollupChunkPauseMs,
+          shouldStop: () => this.stopped,
+          bufferedMetrics: this.writeBuffer.getBufferedMetricsMap(),
+        },
+      );
+      const finishedMs = Date.now();
+      const finishedSec = Math.floor(finishedMs / 1000);
+      this.last5mRollupAtMs = finishedMs;
+      this.telemetry.lastRollup5mAt = finishedSec;
+      this.telemetry.lastRollupHourlyAt = finishedSec;
+      const durationMs = finishedMs - startedAt;
+      const pausedMs = result.pausedMs ?? 0;
+      const activeMs = Math.max(0, durationMs - pausedMs);
+      if (activeMs > 1000) {
         workerLogger.warn(
-          { durationMs, ...result },
-          `Hourly maintenance took ${durationMs}ms (>1000ms)`,
+          { durationMs, activeMs, ...result },
+          `Hourly maintenance active DB work took ${activeMs}ms (>1000ms; total ${durationMs}ms across ${result.rollupChunks ?? 0} rollup chunks, ${result.pruneBatches ?? 0} prune batches, ${result.passiveCheckpoints ?? 0} passive WAL checkpoints)`,
         );
       }
     } catch (err) {

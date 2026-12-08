@@ -11,10 +11,30 @@ export interface WorkerTelemetry {
   snmpFailedPolls1h: number;
 }
 
+export interface BufferedMetricPointDto {
+  ts: number;
+  inBps: number;
+  outBps: number;
+}
+
+export interface BufferedPollStateDto {
+  lastPollTsMs: number;
+  lastInBps: number;
+  lastOutBps: number;
+}
+
+export interface BufferedMetricsSnapshot {
+  metricsByInterface: Record<number, BufferedMetricPointDto[]>;
+  pollStateByInterface: Record<number, BufferedPollStateDto>;
+}
+
 export type MainToWorkerMessage =
   | { type: 'sync-hosts'; requestId?: string }
   | { type: 'discover-host'; hostId: number; requestId?: string }
   | { type: 'discover-all'; requestId?: string }
+  | { type: 'reload-runtime-tuning'; requestId?: string }
+  | { type: 'get-buffered-metrics'; requestId: string; interfaceIds: number[]; fromTs: number; toTs: number }
+  | { type: 'flush-buffer'; requestId?: string }
   | { type: 'get-telemetry'; requestId: string }
   | { type: 'shutdown' };
 

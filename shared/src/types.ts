@@ -48,6 +48,7 @@ export interface SecuritySettingsDto {
   lockoutDurationMinutes: number;
   attemptResetMinutes: number;
   alertAfterAttempt: number;
+  userLockoutEnabled?: boolean;
   ipWhitelist: string[];
   ipBlacklist: string[];
 }
@@ -366,4 +367,49 @@ export interface BackupsListResponseDto {
   backups: BackupFileDto[];
   demoMode: boolean;
   maxUploadMb?: number;
+}
+
+export type DiskIoProfile = 'fast_nvme' | 'balanced_sata' | 'low_io' | 'custom';
+
+export interface RuntimeTuningSettingsDto {
+  diskIoProfile: DiskIoProfile;
+  rollupChunkSize: number;
+  rollupChunkPauseMs: number;
+  metricsFlushIntervalMinutes: number;
+  sqliteCacheSizeMb: number;
+  autoRediscoveryIntervalHours: number;
+  autoRediscoveryConcurrency: number;
+  snmpBackoffThreshold: number;
+  snmpBackoffMinutes: number;
+}
+
+export const DISK_IO_PROFILE_PRESETS: Record<
+  Exclude<DiskIoProfile, 'custom'>,
+  { rollupChunkSize: number; rollupChunkPauseMs: number; metricsFlushIntervalMinutes: number }
+> = {
+  fast_nvme: { rollupChunkSize: 4000, rollupChunkPauseMs: 10, metricsFlushIntervalMinutes: 1 },
+  balanced_sata: { rollupChunkSize: 1500, rollupChunkPauseMs: 50, metricsFlushIntervalMinutes: 10 },
+  low_io: { rollupChunkSize: 500, rollupChunkPauseMs: 150, metricsFlushIntervalMinutes: 15 },
+};
+
+export function resolveDiskIoProfile(
+  rollupChunkSize: number,
+  rollupChunkPauseMs: number,
+  metricsFlushIntervalMinutes: number = 10,
+): DiskIoProfile {
+  for (const [profile, preset] of Object.entries(DISK_IO_PROFILE_PRESETS) as Array<
+    [
+      Exclude<DiskIoProfile, 'custom'>,
+      { rollupChunkSize: number; rollupChunkPauseMs: number; metricsFlushIntervalMinutes: number },
+    ]
+  >) {
+    if (
+      preset.rollupChunkSize === rollupChunkSize &&
+      preset.rollupChunkPauseMs === rollupChunkPauseMs &&
+      preset.metricsFlushIntervalMinutes === metricsFlushIntervalMinutes
+    ) {
+      return profile;
+    }
+  }
+  return 'custom';
 }

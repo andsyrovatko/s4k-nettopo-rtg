@@ -250,13 +250,24 @@
       "invalidRegex": "Invalid regular expression",
       "helperTitle": "Common regex examples:"
     },
-    "autoRediscovery": {
-      "title": "Auto-Rediscovery Interval (Empty / New Hosts)",
-      "description": "How often the poller retries SNMP interface discovery on reachable (UP) hosts that currently have 0 discovered interfaces.",
-      "label": "Rediscovery interval",
-      "hint": "Allowed range: 30s to 2w (examples: 60s, 30m, 1h, 1w)",
-      "saved": "Auto-rediscovery interval saved",
-      "invalid": "Invalid interval. Must be between 30s and 2w (e.g. 60s, 30m, 1h, 1w)."
+    "runtimeTuning": {
+      "title": "Storage, Rollup & Poller Tuning",
+      "description": "Tune SQLite cache memory, chunked 5m rollup pacing, background auto-rediscovery cadence, and consecutive-timeout SNMP backoff.",
+      "diskIoProfile": "Disk I/O Profile",
+      "profileBalancedSata": "Balanced SATA (Default — 10m RAM batch, 1500 rows / 50ms)",
+      "profileFastNvme": "Fast NVMe (1m flush, 4000 rows / 10ms)",
+      "profileLowIo": "Low I/O (15m RAM batch, 500 rows / 150ms)",
+      "profileCustom": "Custom",
+      "rollupChunkSize": "Rollup Chunk Size (rows/tx, 100–10000)",
+      "rollupChunkPauseMs": "Rollup Chunk Pause (ms, 0–2000)",
+      "metricsFlushIntervalMinutes": "Metrics RAM Buffer Flush (min, 1–15)",
+      "sqliteCacheSizeMb": "SQLite Cache Size (MB, 16–512)",
+      "autoRediscoveryIntervalHours": "Auto-Rediscovery Interval (hours, 1–336)",
+      "autoRediscoveryConcurrency": "Auto-Rediscovery Concurrency (1–10)",
+      "snmpBackoffThreshold": "SNMP Timeout Backoff Threshold (1–20)",
+      "snmpBackoffMinutes": "SNMP Backoff Cooldown (min, 0–120; 0 = off)",
+      "hint": "Changes apply live without restarting. Live charts merge SQLite and RAM buffer with 0 delay, and graceful shutdown flushes all buffered metrics safely to disk.",
+      "saved": "Storage, rollup, and poller tuning saved and applied"
     },
     "staleRetention": {
       "title": "Stale Virtual Interface Cleanup",
@@ -272,6 +283,8 @@
       "lockoutDurationMinutes": "Lockout Duration (minutes, 1–10080)",
       "attemptResetMinutes": "Attempt Counter Reset (minutes, 1–10080)",
       "alertAfterAttempt": "Send Alerts Starting From Attempt",
+      "userLockoutEnabled": "Enable Existing User Account Lockout",
+      "userLockoutEnabledHint": "Temporarily lock existing non-exempt accounts after repeated wrong passwords (never blocks the client IP). Failed attempts on non-existent usernames always trigger IP Fail2Ban unless whitelisted.",
       "ipWhitelistTitle": "IP / CIDR Whitelist",
       "ipWhitelistHint": "Whitelisted IPs and CIDR subnets (e.g. 192.0.2.0/24, 192.168.0.0/16, 127.0.0.1) are never IP-banned and immediately unban matching blocks.",
       "ipBlacklistTitle": "IP / CIDR Permanent Blacklist",
@@ -440,6 +453,7 @@
     "usersDisabledNotice": "Demo Mode is active — user creation, role changes, password resets, and deletions are disabled.",
     "systemActionsDisabledNotice": "Demo Mode is active — host config sync, SNMP discovery, and clearing events are disabled.",
     "backupsDisabledNotice": "Database backup downloads, configuration changes, and restores are disabled in Demo Mode.",
+    "runtimeTuningDisabledNotice": "Storage, rollup, and poller tuning changes are disabled in Demo Mode.",
     "topBanner": "Live Demo Mode — Sandbox environment with synthetic traffic data. Administrative changes are disabled.",
     "loginAsSuperadmin": "Login as SuperAdmin",
     "loginAsViewer": "Login as Viewer",

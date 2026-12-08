@@ -2,7 +2,12 @@ import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import type { FastifyBaseLogger } from 'fastify';
 import type { AppConfig } from '../config.js';
-import type { MainToWorkerMessage, WorkerTelemetry, WorkerToMainMessage } from './ipc.js';
+import type {
+  BufferedMetricsSnapshot,
+  MainToWorkerMessage,
+  WorkerTelemetry,
+  WorkerToMainMessage,
+} from './ipc.js';
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -48,6 +53,7 @@ export class PollerBridge {
         hostsDir: this.config.hostsDir,
         snmpConcurrency: this.config.snmpConcurrency,
         demoMode: this.config.demoMode,
+        runtimeTuning: this.config.runtimeTuning,
       },
     });
     this.worker = worker;
@@ -138,7 +144,41 @@ export class PollerBridge {
     return this.sendRequest((requestId) => ({ type: 'discover-all', requestId }), 120_000);
   }
 
-  public async shutdown(timeoutMs: number = 5000): Promise<void> {
+  public reloadRuntimeTuning(): Promise<unknown> {
+    if (!this.worker || this.exited) {
+      return Promise.resolve(null);
+    }
+    return this.sendRequest((requestId) => ({ type: 'reload-runtime-tuning', requestId }), 5_000);
+  }
+
+  public getBufferedMetrics(
+    interfaceIds: number[],
+    fromTs: number,
+    toTs: number,
+  ): Promise<BufferedMetricsSnapshot | null> {
+    if (!this.worker || this.exited || interfaceIds.length === 0) {
+      return Promise.resolve(null);
+    }
+    return this.sendRequest<BufferedMetricsSnapshot>(
+      (requestId) => ({
+        type: 'get-buffered-metrics',
+        requestId,
+        interfaceIds,
+        fromTs,
+        toTs,
+      }),
+      5_000,
+    ).catch(() => null);
+  }
+
+  public flushBuffer(): Promise<unknown> {
+    if (!this.worker || this.exited) {
+      return Promise.resolve(null);
+    }
+    return this.sendRequest((requestId) => ({ type: 'flush-buffer', requestId }), 15_000);
+  }
+
+  public async shutdown(timeoutMs: number = 15_000): Promise<void> {
     const activeWorker = this.worker;
     if (!activeWorker || this.exited) {
       return;

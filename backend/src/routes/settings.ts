@@ -1,16 +1,22 @@
 import type { FastifyInstance } from 'fastify';
-import type { NotificationSettingsUpdateDto, SecuritySettingsDto } from '@nettopo-rtg/shared';
+import type {
+  NotificationSettingsUpdateDto,
+  RuntimeTuningSettingsDto,
+  SecuritySettingsDto,
+} from '@nettopo-rtg/shared';
 import type { AppConfig } from '../config.js';
-import type { SqliteDatabase } from '../db/connection.js';
+import { applySqliteCacheSizeMb, type SqliteDatabase } from '../db/connection.js';
 import type { AuthGuards } from '../auth/rbac.js';
 import {
   compileIgnoredRegexes,
   getAutoRediscoveryInterval,
   getIgnoredInterfacePatterns,
+  getRuntimeTuningSettings,
   getStaleInterfaceRetentionDays,
   matchesIgnoredPattern,
   validateAndSaveAutoRediscoveryInterval,
   validateAndSaveIgnoredPatterns,
+  validateAndSaveRuntimeTuningSettings,
   validateAndSaveStaleInterfaceRetentionDays,
 } from '../db/queries/settings.js';
 import {
@@ -26,12 +32,14 @@ import {
 } from '../db/queries/security.js';
 import { sendTestEmailAlert, sendTestTelegramAlert } from '../security/alerts.js';
 import { sanitizeEnvValue } from '../security/sanitize.js';
+import type { PollerBridge } from '../worker/bridge.js';
 
 export function registerSettingsRoutes(
   app: FastifyInstance,
   db: SqliteDatabase,
   config: AppConfig,
   guards: AuthGuards,
+  pollerBridge?: PollerBridge,
 ): void {
   const adminOrSuper = guards.requireRole('admin', 'superadmin');
   const superadminOnly = guards.requireRole('superadmin');
@@ -120,6 +128,34 @@ export function registerSettingsRoutes(
       } catch (err) {
         return reply.code(400).send({
           error: err instanceof Error ? err.message : 'Invalid retention days',
+        });
+      }
+    },
+  );
+
+  app.get('/api/settings/runtime-tuning', { preHandler: adminOrSuper }, async (_request, reply) => {
+    const settings = getRuntimeTuningSettings(db, config.runtimeTuning);
+    return reply.code(200).send({ settings });
+  });
+
+  app.put<{ Body: Partial<RuntimeTuningSettingsDto> }>(
+    '/api/settings/runtime-tuning',
+    { preHandler: [adminOrSuper, guards.blockInDemoMode] },
+    async (request, reply) => {
+      try {
+        const saved = validateAndSaveRuntimeTuningSettings(
+          db,
+          request.body ?? {},
+          config.runtimeTuning,
+        );
+        applySqliteCacheSizeMb(db, saved.sqliteCacheSizeMb);
+        if (pollerBridge) {
+          await pollerBridge.reloadRuntimeTuning().catch(() => {});
+        }
+        return reply.code(200).send({ settings: saved });
+      } catch (err) {
+        return reply.code(400).send({
+          error: err instanceof Error ? err.message : 'Invalid runtime tuning settings',
         });
       }
     },

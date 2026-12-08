@@ -160,15 +160,20 @@ export function syncHostConfigs(db: SqliteDatabase, hostsDir: string): ConfigSyn
 
   const existingRows = db
     .prepare(
-      'SELECT id, source_path, ip, snmp_version, snmp_community, snmp_counter_bits, is_archived FROM hosts',
+      `SELECT id, hostname, group_name, source_path, ip, snmp_version, snmp_community,
+              snmp_counter_bits, contact_groups, is_archived
+       FROM hosts`,
     )
     .all() as {
     id: number;
+    hostname: string;
+    group_name: string;
     source_path: string;
     ip: string;
     snmp_version: 1 | 2;
     snmp_community: string;
     snmp_counter_bits: 32 | 64;
+    contact_groups: string | null;
     is_archived: number;
   }[];
   const existingByPath = new Map(existingRows.map((row) => [row.source_path, row]));
@@ -240,29 +245,42 @@ export function syncHostConfigs(db: SqliteDatabase, hostsDir: string): ConfigSyn
         included += 1;
 
         const prev = existingByPath.get(sourcePath);
-        const info = upsertHost.run(
-          entry.name,
-          groupName,
-          sourcePath,
-          parsed.ip,
-          parsed.snmpVersion,
-          parsed.snmpCommunity,
-          parsed.snmpCounterBits,
-          parsed.contactGroups,
-          now,
-          now,
-        );
+        const unchanged =
+          prev !== undefined &&
+          prev.is_archived === 0 &&
+          prev.hostname === entry.name &&
+          prev.group_name === groupName &&
+          prev.ip === parsed.ip &&
+          prev.snmp_version === parsed.snmpVersion &&
+          prev.snmp_community === parsed.snmpCommunity &&
+          prev.snmp_counter_bits === parsed.snmpCounterBits &&
+          prev.contact_groups === parsed.contactGroups;
 
-        if (!prev || prev.is_archived === 1) {
-          const hostId = prev ? prev.id : Number(info.lastInsertRowid);
-          newlyActivatedHostIds.push(hostId);
-        } else if (
-          prev.ip !== parsed.ip ||
-          prev.snmp_version !== parsed.snmpVersion ||
-          prev.snmp_community !== parsed.snmpCommunity ||
-          prev.snmp_counter_bits !== parsed.snmpCounterBits
-        ) {
-          configChangedHostIds.push(prev.id);
+        if (!unchanged) {
+          const info = upsertHost.run(
+            entry.name,
+            groupName,
+            sourcePath,
+            parsed.ip,
+            parsed.snmpVersion,
+            parsed.snmpCommunity,
+            parsed.snmpCounterBits,
+            parsed.contactGroups,
+            now,
+            now,
+          );
+
+          if (!prev || prev.is_archived === 1) {
+            const hostId = prev ? prev.id : Number(info.lastInsertRowid);
+            newlyActivatedHostIds.push(hostId);
+          } else if (
+            prev.ip !== parsed.ip ||
+            prev.snmp_version !== parsed.snmpVersion ||
+            prev.snmp_community !== parsed.snmpCommunity ||
+            prev.snmp_counter_bits !== parsed.snmpCounterBits
+          ) {
+            configChangedHostIds.push(prev.id);
+          }
         }
       }
     }

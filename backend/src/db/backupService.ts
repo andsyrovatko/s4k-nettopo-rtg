@@ -258,6 +258,9 @@ export class BackupService {
     const tmpPath = `${finalPath}.tmp`;
 
     try {
+      if (this.pollerBridge) {
+        await this.pollerBridge.flushBuffer().catch(() => {});
+      }
       await this.db.backup(tmpPath);
 
       const stat = fs.statSync(tmpPath);

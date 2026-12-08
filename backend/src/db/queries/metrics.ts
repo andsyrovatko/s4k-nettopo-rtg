@@ -5,6 +5,7 @@ import type {
   MetricsResponseDto,
 } from '@nettopo-rtg/shared';
 import type { SqliteDatabase } from '../connection.js';
+import type { BufferedMetricsSnapshot } from '../../worker/ipc.js';
 import { queryHostStatusSpans } from './statusSpans.js';
 
 interface TierMeta {
@@ -60,7 +61,11 @@ export function selectResolution(
   return TIER_ORDER[idx] ?? '1d';
 }
 
-function getEarliestMetricTs(db: SqliteDatabase, interfaceIds: number[]): number | null {
+function getEarliestMetricTs(
+  db: SqliteDatabase,
+  interfaceIds: number[],
+  bufferedSnapshot?: BufferedMetricsSnapshot | null,
+): number | null {
   if (interfaceIds.length === 0) {
     return null;
   }
@@ -85,6 +90,18 @@ function getEarliestMetricTs(db: SqliteDatabase, interfaceIds: number[]): number
     }
   }
 
+  if (bufferedSnapshot) {
+    for (const ifId of interfaceIds) {
+      const pts = bufferedSnapshot.metricsByInterface[ifId];
+      if (pts && pts.length > 0) {
+        const firstTs = pts[0]!.ts;
+        if (earliest === null || firstTs < earliest) {
+          earliest = firstTs;
+        }
+      }
+    }
+  }
+
   return earliest;
 }
 
@@ -97,6 +114,7 @@ interface RawPointRow {
 }
 
 interface CurrentPollRow {
+  last_poll_ts_ms: number;
   last_in_bps: number;
   last_out_bps: number;
 }
@@ -108,6 +126,7 @@ export function queryMetricsForInterfaces(
     fromTs: number;
     toTs: number;
     nowSec?: number;
+    bufferedSnapshot?: BufferedMetricsSnapshot | null;
   },
 ): MetricsResponseDto {
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
@@ -132,7 +151,7 @@ export function queryMetricsForInterfaces(
     }
   }
 
-  const earliestTs = getEarliestMetricTs(db, targetInterfaceIds);
+  const earliestTs = getEarliestMetricTs(db, targetInterfaceIds, params.bufferedSnapshot);
 
   const isUltraShort = params.toTs - params.fromTs <= 180;
   let effectiveFrom = params.fromTs;
@@ -221,8 +240,15 @@ export function queryMetricsForInterfaces(
      ORDER BY ts ASC`,
   );
 
+  const selectRaw1mRange = db.prepare(
+    `SELECT ts, in_bps, out_bps
+     FROM metrics_1m
+     WHERE interface_id = ? AND ts >= ? AND ts <= ?
+     ORDER BY ts ASC`,
+  );
+
   const selectCurrent = db.prepare(
-    'SELECT last_in_bps, last_out_bps FROM interface_poll_state WHERE interface_id = ?',
+    'SELECT last_poll_ts_ms, last_in_bps, last_out_bps FROM interface_poll_state WHERE interface_id = ?',
   );
 
   const series: Record<string, MetricSeriesDto> = {};
@@ -230,37 +256,115 @@ export function queryMetricsForInterfaces(
   const queryFrom = isUltraShort ? Math.max(0, effectiveFrom - 60) : effectiveFrom;
 
   for (const ifId of targetInterfaceIds) {
-    const rows = selectSeries.all(ifId, queryFrom, params.toTs) as RawPointRow[];
+    const sqlRows = selectSeries.all(ifId, queryFrom, params.toTs) as RawPointRow[];
+    const bufPoints = params.bufferedSnapshot?.metricsByInterface[ifId];
+    let rows: RawPointRow[];
+
+    if (resolution === '1m' && bufPoints && bufPoints.length > 0) {
+      const mergedByTs = new Map<number, RawPointRow>();
+      for (const r of sqlRows) {
+        mergedByTs.set(r.ts, r);
+      }
+      for (const pt of bufPoints) {
+        if (pt.ts >= queryFrom && pt.ts <= params.toTs) {
+          mergedByTs.set(pt.ts, {
+            ts: pt.ts,
+            in_avg: pt.inBps,
+            in_max: pt.inBps,
+            out_avg: pt.outBps,
+            out_max: pt.outBps,
+          });
+        }
+      }
+      rows = Array.from(mergedByTs.values()).sort((a, b) => a.ts - b.ts);
+    } else {
+      rows = sqlRows;
+    }
 
     // Append tail buckets strictly in the same `meta.stepSec` bucket size when querying near `now`
-    if (resolution !== '1m' && params.toTs >= nowSec - meta.stepSec) {
+    const tailLookbackSec = Math.max(meta.stepSec, 1800);
+    if (resolution !== '1m' && params.toTs >= nowSec - tailLookbackSec) {
       const lastRowTs = rows.length > 0 ? rows[rows.length - 1]!.ts : null;
       const tailStart =
         lastRowTs !== null
           ? lastRowTs + meta.stepSec
-          : Math.floor(Math.max(effectiveFrom, nowSec - meta.stepSec) / meta.stepSec) * meta.stepSec;
+          : Math.floor(Math.max(effectiveFrom, nowSec - tailLookbackSec) / meta.stepSec) *
+            meta.stepSec;
 
       if (tailStart <= params.toTs) {
         const canUse1m = resolution === '5m' || nowSec - tailStart <= TIER_META['1m'].retentionSec;
-        const tailRows = canUse1m
-          ? (selectTailFrom1m.all(
-              meta.stepSec,
-              meta.stepSec,
-              ifId,
-              tailStart,
-              params.toTs,
-              meta.stepSec,
-              meta.stepSec,
-            ) as RawPointRow[])
-          : (selectTailFrom5m.all(
-              meta.stepSec,
-              meta.stepSec,
-              ifId,
-              tailStart,
-              params.toTs,
-              meta.stepSec,
-              meta.stepSec,
-            ) as RawPointRow[]);
+        let tailRows: RawPointRow[];
+
+        if (canUse1m && bufPoints && bufPoints.length > 0) {
+          const raw1m = selectRaw1mRange.all(ifId, tailStart, params.toTs) as Array<{
+            ts: number;
+            in_bps: number;
+            out_bps: number;
+          }>;
+          const merged1m = new Map<number, { ts: number; in_bps: number; out_bps: number }>();
+          for (const r of raw1m) {
+            merged1m.set(r.ts, r);
+          }
+          for (const pt of bufPoints) {
+            if (pt.ts >= tailStart && pt.ts <= params.toTs) {
+              merged1m.set(pt.ts, { ts: pt.ts, in_bps: pt.inBps, out_bps: pt.outBps });
+            }
+          }
+
+          const bucketAgg = new Map<
+            number,
+            { inSum: number; inMax: number; outSum: number; outMax: number; count: number }
+          >();
+          for (const pt of merged1m.values()) {
+            const bTs = Math.floor(pt.ts / meta.stepSec) * meta.stepSec;
+            const agg = bucketAgg.get(bTs);
+            if (!agg) {
+              bucketAgg.set(bTs, {
+                inSum: pt.in_bps,
+                inMax: pt.in_bps,
+                outSum: pt.out_bps,
+                outMax: pt.out_bps,
+                count: 1,
+              });
+            } else {
+              agg.inSum += pt.in_bps;
+              if (pt.in_bps > agg.inMax) agg.inMax = pt.in_bps;
+              agg.outSum += pt.out_bps;
+              if (pt.out_bps > agg.outMax) agg.outMax = pt.out_bps;
+              agg.count += 1;
+            }
+          }
+
+          tailRows = Array.from(bucketAgg.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([bTs, agg]) => ({
+              ts: bTs,
+              in_avg: Math.round(agg.inSum / agg.count),
+              in_max: agg.inMax,
+              out_avg: Math.round(agg.outSum / agg.count),
+              out_max: agg.outMax,
+            }));
+        } else {
+          tailRows = canUse1m
+            ? (selectTailFrom1m.all(
+                meta.stepSec,
+                meta.stepSec,
+                ifId,
+                tailStart,
+                params.toTs,
+                meta.stepSec,
+                meta.stepSec,
+              ) as RawPointRow[])
+            : (selectTailFrom5m.all(
+                meta.stepSec,
+                meta.stepSec,
+                ifId,
+                tailStart,
+                params.toTs,
+                meta.stepSec,
+                meta.stepSec,
+              ) as RawPointRow[]);
+        }
 
         for (const tRow of tailRows) {
           if (lastRowTs === null || tRow.ts > lastRowTs) {
@@ -318,8 +422,31 @@ export function queryMetricsForInterfaces(
     }
 
     const currRow = selectCurrent.get(ifId) as CurrentPollRow | undefined;
+    const bufState = params.bufferedSnapshot?.pollStateByInterface[ifId];
     const hostId = interfaceHostMap.get(ifId);
     const spans = hostId !== undefined ? hostSpansMap.get(hostId) : undefined;
+
+    const useBufferedState =
+      bufState !== undefined && (!currRow || bufState.lastPollTsMs >= currRow.last_poll_ts_ms);
+    const latestTsMs = useBufferedState
+      ? bufState.lastPollTsMs
+      : currRow
+        ? currRow.last_poll_ts_ms
+        : null;
+    const latestInBps = useBufferedState
+      ? bufState.lastInBps
+      : currRow
+        ? currRow.last_in_bps
+        : null;
+    const latestOutBps = useBufferedState
+      ? bufState.lastOutBps
+      : currRow
+        ? currRow.last_out_bps
+        : null;
+
+    const currTsSec = latestTsMs !== null ? Math.floor(latestTsMs / 1000) : null;
+    const preferSeriesLast =
+      resolution === '1m' && prevTs !== null && (currTsSec === null || prevTs > currTsSec);
 
     series[String(ifId)] = {
       ts: tsArr,
@@ -330,10 +457,10 @@ export function queryMetricsForInterfaces(
       stats: {
         inMax,
         inAvg: count > 0 ? Math.round(inSum / count) : 0,
-        inCurrent: currRow ? currRow.last_in_bps : lastInVal,
+        inCurrent: preferSeriesLast ? lastInVal : (latestInBps ?? lastInVal),
         outMax,
         outAvg: count > 0 ? Math.round(outSum / count) : 0,
-        outCurrent: currRow ? currRow.last_out_bps : lastOutVal,
+        outCurrent: preferSeriesLast ? lastOutVal : (latestOutBps ?? lastOutVal),
       },
       ...(spans && spans.length > 0 ? { statusSpans: spans } : {}),
     };
@@ -357,6 +484,7 @@ export function queryHostMetrics(
     toTs: number;
     interfaceIds?: number[];
     nowSec?: number;
+    bufferedSnapshot?: BufferedMetricsSnapshot | null;
   },
 ): MetricsResponseDto {
   let targetInterfaceIds: number[];
@@ -386,5 +514,6 @@ export function queryHostMetrics(
     fromTs: params.fromTs,
     toTs: params.toTs,
     nowSec: params.nowSec,
+    bufferedSnapshot: params.bufferedSnapshot,
   });
 }

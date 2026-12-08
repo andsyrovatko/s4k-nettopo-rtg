@@ -1,3 +1,4 @@
+import './testEnv.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -22,6 +23,9 @@ import {
   buildFailedLoginAlert,
   buildIpBlockedAlert,
   buildUserBlockedAlert,
+  isExternalNotificationsDisabled,
+  setAlertCaptureSink,
+  type DispatchedAlertRecord,
 } from './security/alerts.js';
 import { ipMatchesEntry, isValidIpOrCidr } from './security/ipUtils.js';
 import { sendSmtpMail } from './security/smtpClient.js';
@@ -120,7 +124,23 @@ async function runSecurityVerification(): Promise<void> {
   await seedInitialSuperadmin(db, config);
   const app = await buildApp(db, config, { logger: false, serveStatic: false });
 
+  const capturedAlerts: DispatchedAlertRecord[] = [];
+  setAlertCaptureSink((record) => {
+    capturedAlerts.push(record);
+  });
+
   try {
+    assert.equal(isExternalNotificationsDisabled(), true, 'External notifications must be disabled in test runs');
+    const initialNotifRow = db
+      .prepare("SELECT value FROM app_settings WHERE key = 'security_notifications'")
+      .get() as { value: string } | undefined;
+    assert.ok(initialNotifRow, 'Bootstrapped notification settings row should exist');
+    const initialNotifParsed = JSON.parse(initialNotifRow.value) as {
+      telegramEnabled: boolean;
+      smtpEnabled: boolean;
+    };
+    assert.equal(initialNotifParsed.telegramEnabled, false, 'Test bootstrap must keep telegramEnabled=false');
+    assert.equal(initialNotifParsed.smtpEnabled, false, 'Test bootstrap must keep smtpEnabled=false');
     // 1. SQLite DB file permissions (0600)
     const dbStat = fs.statSync(dbPath);
     assert.equal(dbStat.mode & 0o777, 0o600, 'SQLite DB file mode must be 0600');
@@ -1037,6 +1057,121 @@ async function runSecurityVerification(): Promise<void> {
     assert.equal(adm1EditLockedOp1Name.statusCode, 200, 'Higher-ranked actor can still edit locked lower user fullName');
     assert.equal((adm1EditLockedOp1Name.json() as { user: UserDto }).user.fullName, 'Admin Override Name');
 
+    // 18. userLockoutEnabled toggle + alert targetType scope + system_events blockType/userExists audit
+    const failedUserScopeAlert = buildFailedLoginAlert({
+      username: 'op2',
+      clientIp: '203.0.113.5',
+      attempt: 2,
+      maxAttempts: 3,
+      targetType: 'user',
+      tsSec: 1700000000,
+    });
+    assert.ok(failedUserScopeAlert.text.includes('Existing user account'));
+    const failedIpScopeAlert = buildFailedLoginAlert({
+      username: 'ghost_login',
+      clientIp: '203.0.113.5',
+      attempt: 2,
+      maxAttempts: 3,
+      targetType: 'ip',
+      tsSec: 1700000000,
+    });
+    assert.ok(failedIpScopeAlert.text.includes('Non-existent username (IP Fail2Ban)'));
+
+    const secGetBefore = await app.inject({
+      method: 'GET',
+      url: '/api/settings/security',
+      headers: { cookie: rootCookie },
+    });
+    assert.equal(secGetBefore.statusCode, 200);
+    assert.equal((secGetBefore.json() as { settings: SecuritySettingsDto }).settings.userLockoutEnabled, true);
+
+    const disableUserLockoutRes = await app.inject({
+      method: 'PUT',
+      url: '/api/settings/security',
+      headers: { cookie: rootCookie },
+      payload: {
+        maxLoginAttempts: 3,
+        lockoutDurationMinutes: 60,
+        attemptResetMinutes: 15,
+        alertAfterAttempt: 2,
+        userLockoutEnabled: false,
+        ipWhitelist: ['10.10.0.0/24'],
+        ipBlacklist: [],
+      } satisfies SecuritySettingsDto,
+    });
+    assert.equal(disableUserLockoutRes.statusCode, 200);
+    assert.equal(
+      (disableUserLockoutRes.json() as { settings: SecuritySettingsDto }).settings.userLockoutEnabled,
+      false,
+    );
+
+    const existingUserNoLockIp = '198.51.100.210';
+    for (let i = 0; i < 5; i += 1) {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: { 'x-forwarded-for': existingUserNoLockIp },
+        payload: { username: 'op2', password: 'WrongPassword!' },
+      });
+      assert.equal(r.statusCode, 401, 'When userLockoutEnabled=false, existing user must not lock (never 423/429)');
+    }
+    const op2DbRow = db
+      .prepare('SELECT locked_until FROM users WHERE id = ?')
+      .get(op2.id) as { locked_until: number | null };
+    assert.equal(op2DbRow.locked_until, null);
+    const noIpBlockRow = db
+      .prepare('SELECT ip FROM ip_login_blocks WHERE ip = ?')
+      .get(existingUserNoLockIp);
+    assert.equal(noIpBlockRow, undefined, 'Existing username wrong passwords must never create ip_login_blocks row');
+
+    // Non-existent username still blocks IP when userLockoutEnabled=false
+    const nonExistentIp = '198.51.100.211';
+    for (let i = 0; i < 2; i += 1) {
+      const r = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: { 'x-forwarded-for': nonExistentIp },
+        payload: { username: 'does_not_exist_99', password: 'guess' },
+      });
+      assert.equal(r.statusCode, 401);
+    }
+    const nonExistentBlocked = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      headers: { 'x-forwarded-for': nonExistentIp },
+      payload: { username: 'does_not_exist_99', password: 'guess' },
+    });
+    assert.equal(nonExistentBlocked.statusCode, 429, 'Non-existent username brute force must still block IP');
+
+    const ipBlockedEvt = db
+      .prepare("SELECT details_json FROM system_events WHERE event_type = 'ip_blocked' ORDER BY id DESC LIMIT 1")
+      .get() as { details_json: string } | undefined;
+    assert.ok(ipBlockedEvt);
+    const ipBlockedDetails = JSON.parse(ipBlockedEvt.details_json) as { blockType?: string; userExists?: boolean };
+    assert.equal(ipBlockedDetails.blockType, 'ip');
+    assert.equal(ipBlockedDetails.userExists, false);
+
+    const userLockedEvt = db
+      .prepare("SELECT details_json FROM system_events WHERE event_type = 'user_locked' ORDER BY id DESC LIMIT 1")
+      .get() as { details_json: string } | undefined;
+    assert.ok(userLockedEvt);
+    const userLockedDetails = JSON.parse(userLockedEvt.details_json) as { blockType?: string; userExists?: boolean };
+    assert.equal(userLockedDetails.blockType, 'user');
+    assert.equal(userLockedDetails.userExists, true);
+
+    assert.ok(
+      capturedAlerts.some((a) => a.suppressed && a.channel === 'telegram' && a.subject.includes('IP Address Blocked')),
+      'Captured suppressed Telegram IP-blocked alert in memory',
+    );
+    assert.ok(
+      capturedAlerts.some((a) => a.suppressed && a.channel === 'smtp' && a.subject.includes('IP Address Blocked')),
+      'Captured suppressed SMTP IP-blocked alert in memory',
+    );
+    assert.ok(
+      capturedAlerts.some((a) => a.suppressed && a.text.includes('Existing user account')),
+      'Captured suppressed failed-login alert for existing user scope in memory',
+    );
+
     console.log('Security & Fail2Ban verification PASSED:', {
       dbPermissions0600: 'ok',
       securityHeaders: 'ok',
@@ -1048,8 +1183,10 @@ async function runSecurityVerification(): Promise<void> {
       ipBlacklistAnd403: 'ok',
       alertTemplatesAndSmtp: 'ok',
       readOnlyEnvAndSecretMasking: 'ok',
+      capturedSuppressedAlerts: capturedAlerts.length,
     });
   } finally {
+    setAlertCaptureSink(null);
     await app.close();
     closeDb(db);
     fs.rmSync(tempDir, { recursive: true, force: true });

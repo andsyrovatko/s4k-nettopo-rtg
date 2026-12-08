@@ -16,6 +16,7 @@ services:
       - ./data:/app/data
       - ${HOSTS_HOST_PATH:-./data/hosts}:/app/data/hosts:ro
     restart: unless-stopped
+    stop_grace_period: 25s
     init: true
     cap_add:
       - NET_RAW
@@ -24,14 +25,14 @@ services:
       resources:
         limits:
           cpus: '2.0'
-          memory: 1024M
+          memory: 1536M
           pids: 500
         reservations:
           memory: 256M
     environment:
       - NODE_ENV=production
       - PORT=3000
-      - NODE_OPTIONS=--max-old-space-size=512
+      - NODE_OPTIONS=--max-old-space-size=768
       - DB_PATH=${DB_PATH:-/app/data/db/nettopo-rtg.sqlite}
       - HOSTS_DIR=/app/data/hosts
     healthcheck:

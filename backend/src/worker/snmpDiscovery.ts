@@ -5,6 +5,7 @@ import {
   getIgnoredInterfacePatterns,
   matchesIgnoredPattern,
 } from '../db/queries/settings.js';
+import { resetHostSnmpBackoff } from './snmpPoller.js';
 import {
   createSnmpSession,
   isVarbindValid,
@@ -413,9 +414,27 @@ export async function discoverHostInterfaces(
     const ignoredRegexes = compileIgnoredRegexes(getIgnoredInterfacePatterns(db));
 
     const existingRows = db
-      .prepare('SELECT id, if_index FROM interfaces WHERE host_id = ?')
-      .all(hostId) as { id: number; if_index: number }[];
-    const existingSet = new Set(existingRows.map((row) => row.if_index));
+      .prepare(
+        `SELECT id, if_index, if_descr, if_name, if_alias, if_type, speed_bps,
+                admin_status, oper_status, is_hidden, is_stale, stale_since
+         FROM interfaces
+         WHERE host_id = ?`,
+      )
+      .all(hostId) as Array<{
+      id: number;
+      if_index: number;
+      if_descr: string | null;
+      if_name: string | null;
+      if_alias: string | null;
+      if_type: number | null;
+      speed_bps: number;
+      admin_status: number | null;
+      oper_status: number | null;
+      is_hidden: number;
+      is_stale: number;
+      stale_since: number | null;
+    }>;
+    const existingByIndex = new Map(existingRows.map((row) => [row.if_index, row]));
 
     const insertInterface = db.prepare(`
       INSERT INTO interfaces (
@@ -424,16 +443,30 @@ export async function discoverHostInterfaces(
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
     `);
 
-    const updateInterface = db.prepare(`
+    const updateInterfaceWithText = db.prepare(`
       UPDATE interfaces SET
         if_descr = ?,
         if_name = ?,
-        if_alias = CASE WHEN ? = 1 OR ? IS NOT NULL THEN ? ELSE if_alias END,
+        if_alias = ?,
         if_type = ?,
         speed_bps = ?,
         admin_status = ?,
         oper_status = ?,
-        is_hidden = CASE WHEN ? = 1 THEN 1 ELSE 0 END,
+        is_hidden = ?,
+        is_stale = 0,
+        stale_since = NULL,
+        updated_at = ?
+      WHERE host_id = ? AND if_index = ?
+    `);
+
+    // Omit text columns so SQLite's AFTER UPDATE OF (if_alias, custom_alias, if_name, if_descr) FTS5 trigger is skipped
+    const updateInterfaceMetaOnly = db.prepare(`
+      UPDATE interfaces SET
+        if_type = ?,
+        speed_bps = ?,
+        admin_status = ?,
+        oper_status = ?,
+        is_hidden = ?,
         is_stale = 0,
         stale_since = NULL,
         updated_at = ?
@@ -461,9 +494,10 @@ export async function discoverHostInterfaces(
 
     const tx = db.transaction(() => {
       for (const iface of byIndex.values()) {
+        const existing = existingByIndex.get(iface.ifIndex);
         const isIgnored = matchesIgnoredPattern(iface.ifName, iface.ifDescr, ignoredRegexes);
         if (isIgnored) {
-          if (existingSet.has(iface.ifIndex)) {
+          if (existing && (existing.is_hidden !== 1 || existing.is_stale !== 1 || existing.stale_since === null)) {
             markIgnored.run(now, now, hostId, iface.ifIndex);
           }
           continue;
@@ -471,23 +505,48 @@ export async function discoverHostInterfaces(
 
         seenIndices.add(iface.ifIndex);
         const autoHide = shouldAutoHideInterface(iface.ifType, iface.ifDescr, iface.ifName) ? 1 : 0;
-        if (existingSet.has(iface.ifIndex)) {
-          // Reset is_hidden = 0 & is_stale = 0 when interface no longer matches Ignored Interfaces regex
-          updateInterface.run(
-            iface.ifDescr,
-            iface.ifName,
-            aliasWalkSucceeded ? 1 : 0,
-            iface.ifAlias,
-            iface.ifAlias,
-            iface.ifType,
-            iface.speedBps,
-            iface.adminStatus,
-            iface.operStatus,
-            autoHide,
-            now,
-            hostId,
-            iface.ifIndex,
-          );
+        if (existing) {
+          const nextAlias =
+            aliasWalkSucceeded || iface.ifAlias !== null ? iface.ifAlias : existing.if_alias;
+          const textChanged =
+            existing.if_descr !== iface.ifDescr ||
+            existing.if_name !== iface.ifName ||
+            existing.if_alias !== nextAlias;
+          const metaChanged =
+            existing.if_type !== iface.ifType ||
+            existing.speed_bps !== iface.speedBps ||
+            existing.admin_status !== iface.adminStatus ||
+            existing.oper_status !== iface.operStatus ||
+            existing.is_hidden !== autoHide ||
+            existing.is_stale !== 0 ||
+            existing.stale_since !== null;
+
+          if (textChanged) {
+            updateInterfaceWithText.run(
+              iface.ifDescr,
+              iface.ifName,
+              nextAlias,
+              iface.ifType,
+              iface.speedBps,
+              iface.adminStatus,
+              iface.operStatus,
+              autoHide,
+              now,
+              hostId,
+              iface.ifIndex,
+            );
+          } else if (metaChanged) {
+            updateInterfaceMetaOnly.run(
+              iface.ifType,
+              iface.speedBps,
+              iface.adminStatus,
+              iface.operStatus,
+              autoHide,
+              now,
+              hostId,
+              iface.ifIndex,
+            );
+          }
         } else {
           insertInterface.run(
             hostId,
@@ -507,7 +566,7 @@ export async function discoverHostInterfaces(
       }
 
       for (const row of existingRows) {
-        if (!seenIndices.has(row.if_index)) {
+        if (!seenIndices.has(row.if_index) && (row.is_stale !== 1 || row.stale_since === null)) {
           markStale.run(now, now, hostId, row.if_index);
         }
       }
@@ -519,6 +578,10 @@ export async function discoverHostInterfaces(
     });
 
     tx();
+
+    if (seenIndices.size > 0) {
+      resetHostSnmpBackoff(hostId);
+    }
 
     return {
       hostId,

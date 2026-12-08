@@ -1,7 +1,8 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
-import type { BrandingDto, LanguageCode } from '@nettopo-rtg/shared';
+import type { BrandingDto, LanguageCode, RuntimeTuningSettingsDto } from '@nettopo-rtg/shared';
+import { resolveDiskIoProfile } from '@nettopo-rtg/shared';
 
 export interface BackupEnvConfig {
   enabled: boolean;
@@ -29,6 +30,7 @@ export interface AppConfig {
   githubUrl: string;
   backup: BackupEnvConfig;
   branding: BrandingDto;
+  runtimeTuning: RuntimeTuningSettingsDto;
 }
 
 const ALL_SUPPORTED_LANGUAGES: readonly LanguageCode[] = ['en', 'uk', 'ru'];
@@ -127,6 +129,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ? path.join(path.dirname(rawDbPath), 'nettopo-rtg-demo.sqlite')
       : rawDbPath;
 
+  const rollupChunkSize = parseBoundedIntEnv(env.ROLLUP_CHUNK_SIZE, 1500, 100, 10000);
+  const rollupChunkPauseMs = parseBoundedIntEnv(env.ROLLUP_CHUNK_PAUSE_MS, 50, 0, 2000);
+  const metricsFlushIntervalMinutes = parseBoundedIntEnv(env.METRICS_FLUSH_INTERVAL_MINUTES, 10, 1, 15);
+
   return {
     port: parseIntEnv(env.PORT, 3000),
     nodeEnv: env.NODE_ENV ?? 'development',
@@ -155,6 +161,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       appShortTag: (env.APP_SHORT_TAG ?? '').trim() || DEFAULT_BRANDING.appShortTag,
       appSubtitle: (env.APP_SUBTITLE ?? '').trim() || DEFAULT_BRANDING.appSubtitle,
       appAuthor: (env.APP_AUTHOR ?? '').trim() || DEFAULT_BRANDING.appAuthor,
+    },
+    runtimeTuning: {
+      diskIoProfile: resolveDiskIoProfile(
+        rollupChunkSize,
+        rollupChunkPauseMs,
+        metricsFlushIntervalMinutes,
+      ),
+      rollupChunkSize,
+      rollupChunkPauseMs,
+      metricsFlushIntervalMinutes,
+      sqliteCacheSizeMb: parseBoundedIntEnv(env.SQLITE_CACHE_SIZE_MB, 64, 16, 512),
+      autoRediscoveryIntervalHours: parseBoundedIntEnv(env.AUTO_REDISCOVERY_INTERVAL_HOURS, 12, 1, 336),
+      autoRediscoveryConcurrency: parseBoundedIntEnv(env.AUTO_REDISCOVERY_CONCURRENCY, 2, 1, 10),
+      snmpBackoffThreshold: parseBoundedIntEnv(env.SNMP_BACKOFF_THRESHOLD, 3, 1, 20),
+      snmpBackoffMinutes: parseBoundedIntEnv(env.SNMP_BACKOFF_MINUTES, 5, 0, 120),
     },
   };
 }
