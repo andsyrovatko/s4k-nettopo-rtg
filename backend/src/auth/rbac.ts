@@ -17,6 +17,7 @@ export interface AuthenticatedUser {
   sidebarWidth: number | null;
   showPeaks: boolean;
   showInterpolatedPoints: boolean;
+  syncTooltips: boolean;
   canChangePassword: boolean;
   startChartsLocked: boolean;
   fullNameLocked: boolean;
@@ -47,6 +48,7 @@ interface DbUserAuthRow {
   sidebar_width: number | null;
   show_peaks: number;
   show_interpolated_points: number;
+  sync_tooltips: number;
   can_change_password: number;
   start_charts_locked: number;
   full_name_locked: number;
@@ -83,7 +85,7 @@ export function createAuthGuards(db: SqliteDatabase, config: AppConfig): AuthGua
     const row = db
       .prepare(
         `SELECT id, username, full_name, role, theme, language, grid_columns, sidebar_collapsed, sidebar_width, show_peaks,
-                show_interpolated_points, can_change_password, start_charts_locked, full_name_locked, lockout_exempt, token_version, is_active, created_at, updated_at, last_login_at
+                show_interpolated_points, sync_tooltips, can_change_password, start_charts_locked, full_name_locked, lockout_exempt, token_version, is_active, created_at, updated_at, last_login_at
          FROM users
          WHERE id = ?`,
       )
@@ -105,6 +107,7 @@ export function createAuthGuards(db: SqliteDatabase, config: AppConfig): AuthGua
       sidebarWidth: row.sidebar_width ?? null,
       showPeaks: row.show_peaks === 1,
       showInterpolatedPoints: row.show_interpolated_points === 1,
+      syncTooltips: row.sync_tooltips === 1,
       canChangePassword: row.can_change_password === 1,
       startChartsLocked: row.start_charts_locked === 1,
       fullNameLocked: row.full_name_locked === 1,

@@ -114,6 +114,7 @@ async function runApiVerification(): Promise<void> {
     });
     assert.equal(createOp.statusCode, 201);
     const opUser = (createOp.json() as { user: UserDto }).user;
+    assert.equal(opUser.syncTooltips, false);
 
     const createAdm = await app.inject({
       method: 'POST',
@@ -262,6 +263,7 @@ async function runApiVerification(): Promise<void> {
         sidebarWidth: 320,
         showPeaks: false,
         showInterpolatedPoints: false,
+        syncTooltips: true,
       },
     });
     assert.equal(opPref.statusCode, 200);
@@ -272,6 +274,32 @@ async function runApiVerification(): Promise<void> {
     assert.equal(opPrefUser.sidebarWidth, 320);
     assert.equal(opPrefUser.showPeaks, false);
     assert.equal(opPrefUser.showInterpolatedPoints, false);
+    assert.equal(opPrefUser.syncTooltips, true);
+
+    const opMeAfterPref = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: opCookie },
+    });
+    assert.equal(opMeAfterPref.statusCode, 200);
+    assert.equal((opMeAfterPref.json() as { user: UserDto }).user.syncTooltips, true);
+
+    const superMeIsolation = await app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { cookie: superCookie },
+    });
+    assert.equal(superMeIsolation.statusCode, 200);
+    assert.equal((superMeIsolation.json() as { user: UserDto }).user.syncTooltips, false);
+
+    const opPrefResetTooltip = await app.inject({
+      method: 'PATCH',
+      url: '/api/me/preferences',
+      headers: { cookie: opCookie },
+      payload: { syncTooltips: false },
+    });
+    assert.equal(opPrefResetTooltip.statusCode, 200);
+    assert.equal((opPrefResetTooltip.json() as { user: UserDto }).user.syncTooltips, false);
 
     // Password change lock + DELETE /api/system/events checks
     const opMe = await app.inject({
@@ -669,11 +697,11 @@ async function runApiVerification(): Promise<void> {
 
     const changelogEn = await app.inject({ method: 'GET', url: '/api/changelog?lang=en' });
     assert.equal(changelogEn.statusCode, 200);
-    assert.equal((changelogEn.json() as ChangelogResponseDto).currentVersion, '0.10.1-beta');
+    assert.equal((changelogEn.json() as ChangelogResponseDto).currentVersion, '0.10.2-beta');
 
     const changelogUk = await app.inject({ method: 'GET', url: '/api/changelog?lang=uk' });
     assert.equal(changelogUk.statusCode, 200);
-    assert.equal((changelogUk.json() as ChangelogResponseDto).currentVersion, '0.10.1-beta');
+    assert.equal((changelogUk.json() as ChangelogResponseDto).currentVersion, '0.10.2-beta');
 
     // 11. Zero-delay merged reads across SQLite + in-memory PollWriteBuffer snapshot (/api/metrics/batch & 5m tails)
     const ramOnlyIfId = Number(

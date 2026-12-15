@@ -10,6 +10,7 @@ interface UPlotChartProps {
   resolution: MetricResolution;
   showPeaks: boolean;
   showInterpolatedPoints?: boolean;
+  syncTooltips?: boolean;
   spanGaps?: boolean;
   xMin?: number;
   xMax?: number;
@@ -17,7 +18,59 @@ interface UPlotChartProps {
   onDoubleClick: () => void;
 }
 
-const SYNC_KEY = 'host-ports';
+interface SharedHoverState {
+  activeChartId: number | null;
+  activeTs: number | null;
+  activeTop: number;
+  allTooltips: boolean;
+}
+
+interface SyncChartHandle {
+  id: number;
+  applyHoverState: (state: SharedHoverState) => void;
+}
+
+let nextChartId = 1;
+const syncRegistry = new Map<number, SyncChartHandle>();
+const sharedHoverState: SharedHoverState = {
+  activeChartId: null,
+  activeTs: null,
+  activeTop: 24,
+  allTooltips: false,
+};
+
+function notifyAllCharts(): void {
+  for (const handle of syncRegistry.values()) {
+    handle.applyHoverState(sharedHoverState);
+  }
+}
+
+function setGlobalAllTooltips(enabled: boolean): void {
+  if (sharedHoverState.allTooltips === enabled) {
+    return;
+  }
+  sharedHoverState.allTooltips = enabled;
+  notifyAllCharts();
+}
+
+function updateActiveHover(chartId: number, ts: number, top: number): void {
+  sharedHoverState.activeChartId = chartId;
+  sharedHoverState.activeTs = ts;
+  sharedHoverState.activeTop = top;
+  notifyAllCharts();
+}
+
+function clearActiveHover(chartId?: number): void {
+  if (chartId !== undefined && sharedHoverState.activeChartId !== chartId) {
+    return;
+  }
+  if (sharedHoverState.activeChartId === null && sharedHoverState.activeTs === null) {
+    return;
+  }
+  sharedHoverState.activeChartId = null;
+  sharedHoverState.activeTs = null;
+  notifyAllCharts();
+}
 
 const RESOLUTION_SECONDS: Record<MetricResolution, number> = {
   '1m': 60,
@@ -31,6 +84,40 @@ function formatTooltipTimestamp(epochSec: number): string {
   const d = new Date(epochSec * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function findClosestIndex(tsArr: number[], targetTs: number): number | null {
+  const len = tsArr.length;
+  if (len === 0) {
+    return null;
+  }
+  if (len === 1 || targetTs <= tsArr[0]!) {
+    return 0;
+  }
+  if (targetTs >= tsArr[len - 1]!) {
+    return len - 1;
+  }
+
+  let lo = 0;
+  let hi = len - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const midVal = tsArr[mid]!;
+    if (midVal === targetTs) {
+      return mid;
+    }
+    if (midVal < targetTs) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const prevIdx = Math.max(0, hi);
+  const nextIdx = Math.min(len - 1, lo);
+  return Math.abs(targetTs - tsArr[prevIdx]!) <= Math.abs(tsArr[nextIdx]! - targetTs)
+    ? prevIdx
+    : nextIdx;
 }
 
 interface PreparedSeriesData {
@@ -186,6 +273,7 @@ export function UPlotChart({
   resolution,
   showPeaks,
   showInterpolatedPoints = true,
+  syncTooltips = false,
   spanGaps = false,
   xMin,
   xMax,
@@ -195,6 +283,8 @@ export function UPlotChart({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
+  const syncTooltipsRef = useRef(syncTooltips);
+  syncTooltipsRef.current = syncTooltips;
   const onSelectRef = useRef(onSelectRange);
   const onDblClickRef = useRef(onDoubleClick);
   onSelectRef.current = onSelectRange;
@@ -209,11 +299,18 @@ export function UPlotChart({
   const hasRenderableData = prepared.ts.length > 0 || statusSpans.length > 0;
 
   useEffect(() => {
+    setGlobalAllTooltips(syncTooltips);
+  }, [syncTooltips]);
+
+  useEffect(() => {
     const el = containerRef.current;
     const tooltipEl = tooltipRef.current;
     if (!el || !hasRenderableData) {
       return;
     }
+
+    const chartId = nextChartId++;
+    sharedHoverState.allTooltips = syncTooltipsRef.current;
 
     const width = Math.max(300, el.clientWidth);
     const height = 190;
@@ -290,13 +387,71 @@ export function UPlotChart({
     const hostDownLabel = t('chart.hostDownBadge');
     const snmpDownLabel = t('chart.snmpDownBadge');
 
+    const renderTooltip = (u: uPlot, idx: number, left: number, top: number): void => {
+      if (!tooltipEl) return;
+      const tsVal = u.data[0]?.[idx];
+      if (typeof tsVal !== 'number') {
+        hideTooltip();
+        return;
+      }
+
+      const inVal = u.data[1]?.[idx] ?? null;
+      const outVal = u.data[2]?.[idx] ?? null;
+      const inPeakVal = includePeaks ? (u.data[3]?.[idx] ?? null) : null;
+      const outPeakVal = includePeaks ? (u.data[4]?.[idx] ?? null) : null;
+      const isInterp = prepared.ts.length > 0 && Boolean(prepared.interpolated[idx]);
+      const resolutionSec = RESOLUTION_SECONDS[resolution];
+      const bucketStart = tsVal;
+      const bucketEnd = tsVal + resolutionSec;
+      const overlapsBucket = (s: { from: number; to: number }) =>
+        s.from < bucketEnd && (s.to > bucketStart || (s.from === s.to && s.from >= bucketStart));
+      const hasHostDown = statusSpans.some((s) => s.status === 'host_down' && overlapsBucket(s));
+      const hasSnmpDown =
+        !hasHostDown && statusSpans.some((s) => s.status === 'snmp_down' && overlapsBucket(s));
+
+      const rows = [
+        `<div class="font-mono text-[10px] text-slate-400 mb-1">${escapeTooltipHtml(formatTooltipTimestamp(tsVal))}</div>`,
+        `<div class="flex items-center justify-between gap-3"><span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>${escapeTooltipHtml(inLabel)}</span><span class="font-mono font-semibold">${escapeTooltipHtml(formatBps(inVal))}</span></div>`,
+        `<div class="flex items-center justify-between gap-3"><span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full bg-blue-500"></span>${escapeTooltipHtml(outLabel)}</span><span class="font-mono font-semibold">${escapeTooltipHtml(formatBps(outVal))}</span></div>`,
+      ];
+      if (includePeaks) {
+        rows.push(
+          `<div class="flex items-center justify-between gap-3 text-slate-400"><span>${escapeTooltipHtml(inPeakLabel)}</span><span class="font-mono">${escapeTooltipHtml(formatBps(inPeakVal))}</span></div>`,
+          `<div class="flex items-center justify-between gap-3 text-slate-400"><span>${escapeTooltipHtml(outPeakLabel)}</span><span class="font-mono">${escapeTooltipHtml(formatBps(outPeakVal))}</span></div>`,
+        );
+      }
+      if (hasHostDown) {
+        rows.push(
+          `<div class="mt-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400">${escapeTooltipHtml(hostDownLabel)}</div>`,
+        );
+      } else if (hasSnmpDown) {
+        rows.push(
+          `<div class="mt-1 rounded bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">${escapeTooltipHtml(snmpDownLabel)}</div>`,
+        );
+      } else if (isInterp) {
+        rows.push(
+          `<div class="mt-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">${escapeTooltipHtml(interpolatedLabel)}</div>`,
+        );
+      }
+      tooltipEl.innerHTML = rows.join('');
+      tooltipEl.style.display = 'block';
+
+      const dpr = window.devicePixelRatio || 1;
+      const plotCssWidth = u.over.clientWidth || u.bbox.width / dpr;
+      const offsetLeft = u.over.offsetLeft + left;
+      const placeLeft = left > plotCssWidth * 0.65;
+      tooltipEl.style.left = placeLeft
+        ? `${Math.max(4, offsetLeft - tooltipEl.offsetWidth - 12)}px`
+        : `${offsetLeft + 12}px`;
+      tooltipEl.style.top = `${Math.max(8, Math.min(top, height - 80))}px`;
+    };
+
     const opts: uPlot.Options = {
       width,
       height,
       padding: [10, 12, 0, 12],
       tzDate: (ts) => new Date(ts * 1000),
       cursor: {
-        sync: { key: SYNC_KEY },
         drag: { x: true, y: false, setScale: false },
         points: {
           size: 8,
@@ -431,7 +586,6 @@ export function UPlotChart({
         ],
         setCursor: [
           (u) => {
-            if (!tooltipEl) return;
             const idx = u.cursor.idx;
             const left = u.cursor.left;
             const top = u.cursor.top;
@@ -443,64 +597,17 @@ export function UPlotChart({
               top === undefined ||
               top < 0
             ) {
-              hideTooltip();
+              clearActiveHover(chartId);
               return;
             }
 
             const tsVal = u.data[0]?.[idx];
             if (typeof tsVal !== 'number') {
-              hideTooltip();
+              clearActiveHover(chartId);
               return;
             }
 
-            const inVal = u.data[1]?.[idx] ?? null;
-            const outVal = u.data[2]?.[idx] ?? null;
-            const inPeakVal = includePeaks ? (u.data[3]?.[idx] ?? null) : null;
-            const outPeakVal = includePeaks ? (u.data[4]?.[idx] ?? null) : null;
-            const isInterp = prepared.ts.length > 0 && Boolean(prepared.interpolated[idx]);
-            const resolutionSec = RESOLUTION_SECONDS[resolution];
-            const bucketStart = tsVal;
-            const bucketEnd = tsVal + resolutionSec;
-            const overlapsBucket = (s: { from: number; to: number }) =>
-              s.from < bucketEnd && (s.to > bucketStart || (s.from === s.to && s.from >= bucketStart));
-            const hasHostDown = statusSpans.some((s) => s.status === 'host_down' && overlapsBucket(s));
-            const hasSnmpDown =
-              !hasHostDown && statusSpans.some((s) => s.status === 'snmp_down' && overlapsBucket(s));
-
-            const rows = [
-              `<div class="font-mono text-[10px] text-slate-400 mb-1">${escapeTooltipHtml(formatTooltipTimestamp(tsVal))}</div>`,
-              `<div class="flex items-center justify-between gap-3"><span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full bg-emerald-500"></span>${escapeTooltipHtml(inLabel)}</span><span class="font-mono font-semibold">${escapeTooltipHtml(formatBps(inVal))}</span></div>`,
-              `<div class="flex items-center justify-between gap-3"><span class="flex items-center gap-1"><span class="inline-block w-2 h-2 rounded-full bg-blue-500"></span>${escapeTooltipHtml(outLabel)}</span><span class="font-mono font-semibold">${escapeTooltipHtml(formatBps(outVal))}</span></div>`,
-            ];
-            if (includePeaks) {
-              rows.push(
-                `<div class="flex items-center justify-between gap-3 text-slate-400"><span>${escapeTooltipHtml(inPeakLabel)}</span><span class="font-mono">${escapeTooltipHtml(formatBps(inPeakVal))}</span></div>`,
-                `<div class="flex items-center justify-between gap-3 text-slate-400"><span>${escapeTooltipHtml(outPeakLabel)}</span><span class="font-mono">${escapeTooltipHtml(formatBps(outPeakVal))}</span></div>`,
-              );
-            }
-            if (hasHostDown) {
-              rows.push(
-                `<div class="mt-1 rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400">${escapeTooltipHtml(hostDownLabel)}</div>`,
-              );
-            } else if (hasSnmpDown) {
-              rows.push(
-                `<div class="mt-1 rounded bg-orange-500/15 px-1.5 py-0.5 text-[10px] font-medium text-orange-600 dark:text-orange-400">${escapeTooltipHtml(snmpDownLabel)}</div>`,
-              );
-            } else if (isInterp) {
-              rows.push(
-                `<div class="mt-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-300">${escapeTooltipHtml(interpolatedLabel)}</div>`,
-              );
-            }
-            tooltipEl.innerHTML = rows.join('');
-            tooltipEl.style.display = 'block';
-
-            const box = u.over.getBoundingClientRect();
-            const offsetLeft = u.over.offsetLeft + left;
-            const placeLeft = left > box.width * 0.65;
-            tooltipEl.style.left = placeLeft
-              ? `${Math.max(4, offsetLeft - tooltipEl.offsetWidth - 12)}px`
-              : `${offsetLeft + 12}px`;
-            tooltipEl.style.top = `${Math.max(8, Math.min(top, height - 80))}px`;
+            updateActiveHover(chartId, tsVal, top);
           },
         ],
       },
@@ -509,6 +616,78 @@ export function UPlotChart({
     const instance = new uPlot(opts, data, el);
     plotRef.current = instance;
     instance.syncRect(true);
+
+    const overEl = instance.over;
+    const cursorYEl = overEl.querySelector('.u-cursor-y') as HTMLElement | null;
+
+    const applyHoverState = (state: SharedHoverState): void => {
+      if (state.activeChartId === null || state.activeTs === null) {
+        hideTooltip();
+        if (cursorYEl) {
+          cursorYEl.style.visibility = '';
+        }
+        instance.setCursor({ left: -10, top: -10 }, false);
+        return;
+      }
+
+      if (state.activeChartId === chartId) {
+        if (cursorYEl) {
+          cursorYEl.style.visibility = '';
+        }
+        const idx = instance.cursor.idx;
+        const left = instance.cursor.left;
+        const top = instance.cursor.top;
+        if (
+          idx !== null &&
+          idx !== undefined &&
+          left !== undefined &&
+          left >= 0 &&
+          top !== undefined &&
+          top >= 0
+        ) {
+          renderTooltip(instance, idx, left, top);
+        } else {
+          hideTooltip();
+        }
+        return;
+      }
+
+      const dpr = window.devicePixelRatio || 1;
+      const plotCssWidth = overEl.clientWidth || instance.bbox.width / dpr;
+      const plotCssHeight = overEl.clientHeight || height;
+      const xPos = instance.valToPos(state.activeTs, 'x');
+      if (!Number.isFinite(xPos) || plotCssWidth <= 0 || xPos < 0 || xPos > plotCssWidth) {
+        hideTooltip();
+        instance.setCursor({ left: -10, top: -10 }, false);
+        return;
+      }
+
+      if (cursorYEl) {
+        cursorYEl.style.visibility = 'hidden';
+      }
+      const cursorTop = Math.max(1, Math.min(state.activeTop, Math.max(1, plotCssHeight - 1)));
+      instance.setCursor({ left: xPos, top: cursorTop }, false);
+
+      if (state.allTooltips) {
+        const syncedIdx = findClosestIndex(plotTs, state.activeTs);
+        if (syncedIdx !== null) {
+          renderTooltip(instance, syncedIdx, xPos, state.activeTop);
+        } else {
+          hideTooltip();
+        }
+      } else {
+        hideTooltip();
+      }
+    };
+
+    syncRegistry.set(chartId, { id: chartId, applyHoverState });
+    if (sharedHoverState.activeTs !== null) {
+      applyHoverState(sharedHoverState);
+    }
+
+    const handleLeave = () => {
+      clearActiveHover(chartId);
+    };
 
     const syncBounds = () => {
       plotRef.current?.syncRect(true);
@@ -527,15 +706,19 @@ export function UPlotChart({
     });
     ro.observe(el);
 
+    overEl.addEventListener('mouseleave', handleLeave);
     el.addEventListener('mouseenter', syncBounds);
-    el.addEventListener('mouseleave', hideTooltip);
+    el.addEventListener('mouseleave', handleLeave);
     window.addEventListener('scroll', syncBounds, { passive: true, capture: true });
 
     return () => {
+      overEl.removeEventListener('mouseleave', handleLeave);
       el.removeEventListener('mouseenter', syncBounds);
-      el.removeEventListener('mouseleave', hideTooltip);
+      el.removeEventListener('mouseleave', handleLeave);
       window.removeEventListener('scroll', syncBounds, true);
       ro.disconnect();
+      syncRegistry.delete(chartId);
+      clearActiveHover(chartId);
       instance.destroy();
       plotRef.current = null;
     };

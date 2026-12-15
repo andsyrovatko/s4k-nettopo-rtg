@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.10.2-beta] - 2026-12-13
+
+### Per-User Synchronized Chart Tooltips Toggle
+- [NEW] Added a per-user **All tooltips: OFF / ON** (`syncTooltips`, defaulting to `false` / `OFF`) toggle button in the top chart control bar (`ZabbixTimeBar.tsx`) right next to **Peaks** and **Int. points**, complete with a descriptive hover tooltip and localized labels across `en.json`, `uk.json`, and `ru.json`.
+- [IMPROVEMENT] Updated `UPlotChart.tsx` so synchronized vertical crosshair lines remain active across all charts in both modes, while hover popups appear **only on the currently hovered (active) chart** when `All tooltips` is `OFF` (preventing visual clutter across multi-chart grids) and appear simultaneously on all synchronized charts when toggled `ON`.
+- [NEW] Persisted `syncTooltips` per user in SQLite (`017_sync_tooltips.sql` adding `users.sync_tooltips`, exposed via `UserDto`, `/api/auth/me`, and `PATCH /api/auth/preferences` / `PATCH /api/me/preferences`) with optimistic UI updates in `TimeRangeContext.tsx` and graceful local-only fallback in Demo Mode or unauthenticated sessions.
+- [FIX] Replaced uPlot's lazy per-chart `cursor.sync` pub/sub in `UPlotChart.tsx` with a deterministic shared hover/sync registry (`activeChartId`, `activeTs`, `allTooltips`) so `All tooltips: ON` immediately renders popups across all mounted charts at the synced timestamp (including untouched charts), `All tooltips: OFF` restricts popups strictly to the actively hovered chart while keeping vertical crosshairs synced, leaving all charts clears every tooltip and crosshair, and toggling ON/OFF immediately updates all charts with zero stale popups.
+
 ## [v0.10.1-beta] - 2026-12-08
 
 ### Non-Blocking Chunked Hourly Maintenance & WAL-Bounded Retention Pruning

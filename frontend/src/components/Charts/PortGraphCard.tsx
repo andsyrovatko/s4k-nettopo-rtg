@@ -17,6 +17,7 @@ interface PortGraphCardProps {
   toTs?: number;
   showPeaks: boolean;
   showInterpolatedPoints?: boolean;
+  syncTooltips?: boolean;
   isFiveMinPoll?: boolean;
   isLoading?: boolean;
   isHighlighted: boolean;
@@ -43,6 +44,7 @@ export function PortGraphCard({
   toTs,
   showPeaks,
   showInterpolatedPoints = true,
+  syncTooltips = false,
   isFiveMinPoll = false,
   isLoading = false,
   isHighlighted,
@@ -187,6 +189,7 @@ export function PortGraphCard({
             resolution={resolution}
             showPeaks={showPeaks}
             showInterpolatedPoints={showInterpolatedPoints}
+            syncTooltips={syncTooltips}
             spanGaps={isOnuSubInterface}
             xMin={fromTs}
             xMax={toTs}

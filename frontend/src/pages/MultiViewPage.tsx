@@ -42,6 +42,7 @@ export function MultiViewPage() {
     resolvedTo,
     showPeaks,
     showInterpolatedPoints,
+    syncTooltips,
     gridColumns,
     refreshTick,
     zoomToTimestamps,
@@ -281,6 +282,7 @@ export function MultiViewPage() {
                           toTs={metrics?.to ?? resolvedTo}
                           showPeaks={showPeaks}
                           showInterpolatedPoints={showInterpolatedPoints}
+                          syncTooltips={syncTooltips}
                           isFiveMinPoll={isHeavyOlt && isVirtualOnuInterface(iface)}
                           isLoading={metricsLoading}
                           isHighlighted={false}
@@ -317,6 +319,7 @@ export function MultiViewPage() {
                       toTs={metrics?.to ?? resolvedTo}
                       showPeaks={showPeaks}
                       showInterpolatedPoints={showInterpolatedPoints}
+                      syncTooltips={syncTooltips}
                       isLoading={metricsLoading}
                       isHighlighted={false}
                       onSelectRange={zoomToTimestamps}

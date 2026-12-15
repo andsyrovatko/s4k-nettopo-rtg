@@ -15,6 +15,7 @@ import {
   type GridColumns,
 } from '@nettopo-rtg/shared';
 import { useAuth } from './AuthContext';
+import { useBranding } from './BrandingContext';
 
 export type RefreshIntervalSec = 0 | 15 | 30 | 60 | 300;
 
@@ -33,6 +34,7 @@ export interface TimeRangeContextValue {
   refreshIntervalSec: RefreshIntervalSec;
   showPeaks: boolean;
   showInterpolatedPoints: boolean;
+  syncTooltips: boolean;
   gridColumns: GridColumns;
   refreshTick: number;
   setRange: (from: string, to: string, pushHistory?: boolean) => void;
@@ -44,6 +46,7 @@ export interface TimeRangeContextValue {
   setRefreshIntervalSec: (sec: RefreshIntervalSec) => void;
   toggleShowPeaks: () => void;
   toggleShowInterpolatedPoints: () => void;
+  toggleSyncTooltips: () => void;
   setGridColumns: (cols: GridColumns) => void;
   triggerRefresh: () => void;
 }
@@ -56,6 +59,7 @@ const MIN_ZOOM_SPAN_SEC = 300;
 const LS_GRID_COLS = 'nettopo_rtg_grid_cols';
 const LS_SHOW_PEAKS = 'nettopo_rtg_show_peaks';
 const LS_SHOW_INTERP_POINTS = 'nettopo_rtg_show_interpolated_points';
+const LS_SYNC_TOOLTIPS = 'nettopo_rtg_sync_tooltips';
 const SS_TIME_FROM = 'nettopo_rtg_time_from';
 const SS_TIME_TO = 'nettopo_rtg_time_to';
 
@@ -91,6 +95,15 @@ function readInitialShowInterpolatedPoints(): boolean {
   return true;
 }
 
+function readInitialSyncTooltips(): boolean {
+  try {
+    return localStorage.getItem(LS_SYNC_TOOLTIPS) === 'true';
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 function readInitialTimeRange(searchParams: URLSearchParams): RangePair {
   const urlFrom = searchParams.get('from');
   const urlTo = searchParams.get('to');
@@ -123,6 +136,7 @@ export function gridColumnsClass(cols: GridColumns): string {
 
 export function TimeRangeProvider({ children }: { children: ReactNode }) {
   const { user, updatePreferences } = useAuth();
+  const { demoMode } = useBranding();
   const [searchParams, setSearchParams] = useSearchParams();
   const [zoomStack, setZoomStack] = useState<RangePair[]>([]);
   const [refreshIntervalSec, setRefreshIntervalSec] = useState<RefreshIntervalSec>(60);
@@ -130,6 +144,7 @@ export function TimeRangeProvider({ children }: { children: ReactNode }) {
   const [showInterpolatedPoints, setShowInterpolatedPoints] = useState<boolean>(
     readInitialShowInterpolatedPoints,
   );
+  const [syncTooltips, setSyncTooltips] = useState<boolean>(readInitialSyncTooltips);
   const [gridColumns, setGridColumnsState] = useState<GridColumns>(readInitialGridCols);
   const [refreshTick, setRefreshTick] = useState<number>(0);
 
@@ -140,12 +155,15 @@ export function TimeRangeProvider({ children }: { children: ReactNode }) {
   // Sync from authenticated user profile on load
   useEffect(() => {
     if (!user) return;
+    const userSyncTooltips = Boolean(user.syncTooltips);
     setShowPeaks(user.showPeaks);
     setShowInterpolatedPoints(user.showInterpolatedPoints);
+    setSyncTooltips(userSyncTooltips);
     setGridColumnsState(user.gridColumns);
     try {
       localStorage.setItem(LS_SHOW_PEAKS, String(user.showPeaks));
       localStorage.setItem(LS_SHOW_INTERP_POINTS, String(user.showInterpolatedPoints));
+      localStorage.setItem(LS_SYNC_TOOLTIPS, String(userSyncTooltips));
       localStorage.setItem(LS_GRID_COLS, String(user.gridColumns));
     } catch {
       // ignore
@@ -300,6 +318,19 @@ export function TimeRangeProvider({ children }: { children: ReactNode }) {
     });
   }, [updatePreferences]);
 
+  const toggleSyncTooltips = useCallback(() => {
+    const next = !syncTooltips;
+    setSyncTooltips(next);
+    try {
+      localStorage.setItem(LS_SYNC_TOOLTIPS, String(next));
+    } catch {
+      // ignore
+    }
+    if (user && !demoMode) {
+      void updatePreferences({ syncTooltips: next }).catch(() => {});
+    }
+  }, [syncTooltips, user, demoMode, updatePreferences]);
+
   const setGridColumns = useCallback(
     (cols: GridColumns) => {
       setGridColumnsState(cols);
@@ -350,6 +381,7 @@ export function TimeRangeProvider({ children }: { children: ReactNode }) {
         refreshIntervalSec,
         showPeaks,
         showInterpolatedPoints,
+        syncTooltips,
         gridColumns,
         refreshTick,
         setRange,
@@ -361,6 +393,7 @@ export function TimeRangeProvider({ children }: { children: ReactNode }) {
         setRefreshIntervalSec,
         toggleShowPeaks,
         toggleShowInterpolatedPoints,
+        toggleSyncTooltips,
         setGridColumns,
         triggerRefresh,
       }}

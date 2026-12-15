@@ -265,15 +265,16 @@ async function runVerification(): Promise<void> {
     assert.equal(seed2.seeded, false, 'Second seed should be idempotent');
 
     const userRow = db
-      .prepare('SELECT username, password_hash, role, theme, language FROM users WHERE username = ?')
+      .prepare('SELECT username, password_hash, role, theme, language, sync_tooltips FROM users WHERE username = ?')
       .get(config.adminUser) as
-      | { username: string; password_hash: string; role: string; theme: string; language: string }
+      | { username: string; password_hash: string; role: string; theme: string; language: string; sync_tooltips: number }
       | undefined;
 
     assert.ok(userRow, 'Seeded superadmin row must exist');
     assert.equal(userRow.role, 'superadmin');
     assert.equal(userRow.theme, 'system');
     assert.equal(userRow.language, 'en');
+    assert.equal(userRow.sync_tooltips, 0, 'sync_tooltips must default to 0');
     assert.equal(await verifyPassword(userRow.password_hash, config.adminPassword), true, 'Argon2id verify must pass');
 
     console.log('Phase 1 DB verification PASSED:', {

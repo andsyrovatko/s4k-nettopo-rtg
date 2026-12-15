@@ -1,6 +1,6 @@
 {
   "name": "@nettopo-rtg/backend",
-  "version": "0.10.1-beta",
+  "version": "0.10.2-beta",
   "private": true,
   "type": "module",
   "scripts": {

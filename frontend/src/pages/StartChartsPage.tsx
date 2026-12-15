@@ -55,6 +55,7 @@ export function StartChartsPage() {
     resolvedTo,
     showPeaks,
     showInterpolatedPoints,
+    syncTooltips,
     gridColumns,
     refreshTick,
     zoomToTimestamps,
@@ -554,6 +555,7 @@ export function StartChartsPage() {
                     toTs={metrics?.to ?? resolvedTo}
                     showPeaks={showPeaks}
                     showInterpolatedPoints={showInterpolatedPoints}
+                    syncTooltips={syncTooltips}
                     isLoading={metricsLoading}
                     isHighlighted={false}
                     onSelectRange={zoomToTimestamps}

@@ -89,6 +89,7 @@ export const authApi = {
     sidebarWidth?: number | null;
     showPeaks?: boolean;
     showInterpolatedPoints?: boolean;
+    syncTooltips?: boolean;
   }) =>
     apiFetch<{ user: UserDto }>('/api/auth/preferences', {
       method: 'PATCH',

@@ -19,6 +19,7 @@ export interface UserPreferencesPatch {
   sidebarWidth?: number | null;
   showPeaks?: boolean;
   showInterpolatedPoints?: boolean;
+  syncTooltips?: boolean;
 }
 
 export interface AuthContextValue {

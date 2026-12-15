@@ -372,6 +372,7 @@ export function registerAuthRoutes(
       sidebarWidth: u.sidebarWidth,
       showPeaks: u.showPeaks,
       showInterpolatedPoints: u.showInterpolatedPoints,
+      syncTooltips: u.syncTooltips,
       canChangePassword: u.canChangePassword,
       startChartsLocked: u.startChartsLocked,
       fullNameLocked: u.fullNameLocked,
@@ -396,6 +397,7 @@ export function registerAuthRoutes(
         sidebarWidth?: number | null;
         showPeaks?: boolean;
         showInterpolatedPoints?: boolean;
+        syncTooltips?: boolean;
       };
     },
     reply: import('fastify').FastifyReply,
@@ -432,6 +434,10 @@ export function registerAuthRoutes(
       request.body?.showInterpolatedPoints === undefined
         ? u.showInterpolatedPoints
         : Boolean(request.body.showInterpolatedPoints);
+    const nextSyncTooltips =
+      request.body?.syncTooltips === undefined
+        ? u.syncTooltips
+        : Boolean(request.body.syncTooltips);
 
     if (!VALID_THEMES.has(nextTheme)) {
       return reply.code(400).send({ error: 'Invalid theme' });
@@ -450,7 +456,7 @@ export function registerAuthRoutes(
     db.prepare(
       `UPDATE users
        SET theme = ?, language = ?, grid_columns = ?, sidebar_collapsed = ?, sidebar_width = ?,
-           show_peaks = ?, show_interpolated_points = ?, updated_at = ?
+           show_peaks = ?, show_interpolated_points = ?, sync_tooltips = ?, updated_at = ?
        WHERE id = ?`,
     ).run(
       nextTheme,
@@ -460,6 +466,7 @@ export function registerAuthRoutes(
       nextSidebarWidth,
       nextShowPeaks ? 1 : 0,
       nextShowInterpolatedPoints ? 1 : 0,
+      nextSyncTooltips ? 1 : 0,
       now,
       u.id,
     );
@@ -479,6 +486,7 @@ export function registerAuthRoutes(
       sidebarWidth?: number | null;
       showPeaks?: boolean;
       showInterpolatedPoints?: boolean;
+      syncTooltips?: boolean;
     };
   }>('/api/me/preferences', { preHandler: guards.requireAuth }, preferencesHandler);
 
@@ -491,6 +499,7 @@ export function registerAuthRoutes(
       sidebarWidth?: number | null;
       showPeaks?: boolean;
       showInterpolatedPoints?: boolean;
+      syncTooltips?: boolean;
     };
   }>('/api/auth/preferences', { preHandler: guards.requireAuth }, preferencesHandler);
 

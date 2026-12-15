@@ -19,6 +19,7 @@ export interface UserDto {
   sidebarWidth: number | null;
   showPeaks: boolean;
   showInterpolatedPoints: boolean;
+  syncTooltips: boolean;
   canChangePassword: boolean;
   startChartsLocked: boolean;
   fullNameLocked: boolean;

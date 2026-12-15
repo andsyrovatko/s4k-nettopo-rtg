@@ -31,6 +31,7 @@ export function ZabbixTimeBar() {
     refreshIntervalSec,
     showPeaks,
     showInterpolatedPoints,
+    syncTooltips,
     gridColumns,
     setRange,
     zoomOut,
@@ -39,6 +40,7 @@ export function ZabbixTimeBar() {
     setRefreshIntervalSec,
     toggleShowPeaks,
     toggleShowInterpolatedPoints,
+    toggleSyncTooltips,
     setGridColumns,
     triggerRefresh,
   } = useTimeRange();
@@ -180,6 +182,20 @@ export function ZabbixTimeBar() {
             {showInterpolatedPoints
               ? t('timePicker.interpolatedPointsOn')
               : t('timePicker.interpolatedPointsOff')}
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleSyncTooltips}
+            aria-pressed={syncTooltips}
+            title={t('timePicker.syncTooltipsTooltip')}
+            className={`rounded-md border px-2 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              syncTooltips
+                ? 'border-blue-500/50 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                : 'border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {syncTooltips ? t('timePicker.syncTooltipsOn') : t('timePicker.syncTooltipsOff')}
           </button>
 
           {/* Grid Columns (1 | 2 | 3) — desktop only */}
