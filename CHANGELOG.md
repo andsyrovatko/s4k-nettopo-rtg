@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.10.3-beta] - 2026-12-22
+
+### ZTE Switch Interface Description (Alias) Extraction
+- [FIX] Updated `resolveInterfaceAlias` in `backend/src/worker/snmpDiscovery.ts` to extract user-configured port descriptions appended to `ifDescr` (`1.3.6.1.2.1.2.2.1.2`) immediately after `ifName` (`1.3.6.1.2.1.31.1.1.1.1`) on ZTE switches (e.g. ZTE 5128E) and similar devices where `ifAlias` (`1.3.6.1.2.1.31.1.1.1.18`) is empty (for example, `xgei_2/2 up_to_sw1_p25` -> `up_to_sw1_p25`).
+- [IMPROVEMENT] Preserved existing alias resolution priority (non-empty, non-generic `ifAlias` first, then enterprise vendor fallbacks such as D-Link, then the `ifDescr` suffix after a case-insensitive `ifName` prefix followed by whitespace using `slice`/`toLowerCase()`), passed `rawName` and `rawDescr` from `discoverHostInterfaces`, and extracted a shared `GENERIC_INTERFACE_ALIAS_RE` regex to ignore empty or boilerplate suffixes such as `Ethernet Interface Port ...`.
+- [IMPROVEMENT] Added unit tests in `backend/src/worker/verify.ts` covering ZTE-style `ifDescr` suffix extraction (`xgei_2/2`, `gei_1/15`, `smartgroup1`, case-insensitive prefix with multiple spaces), boundary/empty/boilerplate cases returning `null`, and alias precedence rules.
+
 ## [v0.10.2-beta] - 2026-12-13
 
 ### Per-User Synchronized Chart Tooltips Toggle

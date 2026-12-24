@@ -127,11 +127,11 @@ async function runWorkerVerification(): Promise<void> {
     const activeHosts = db
       .prepare('SELECT hostname, group_name, snmp_counter_bits, is_archived FROM hosts ORDER BY hostname')
       .all() as Array<{
-      hostname: string;
-      group_name: string;
-      snmp_counter_bits: number;
-      is_archived: number;
-    }>;
+        hostname: string;
+        group_name: string;
+        snmp_counter_bits: number;
+        is_archived: number;
+      }>;
     assert.equal(activeHosts.length, 2, 'Disabled host must not be inserted');
     assert.equal(activeHosts[0]?.hostname, 'sw-enabled-no');
     assert.equal(activeHosts[0]?.snmp_counter_bits, 64);
@@ -254,6 +254,42 @@ async function runWorkerVerification(): Promise<void> {
     );
     assert.equal(resolveInterfaceAlias('', null), null);
     assert.equal(resolveInterfaceAlias('Ethernet Interface Port 1', null), null);
+    // ZTE-style ifDescr suffix extraction after ifName
+    assert.equal(
+      resolveInterfaceAlias('', null, 'xgei_2/2', 'xgei_2/2 up_to_zte5128e-gagarina7-vpn_p25'),
+      'up_to_zte5128e-gagarina7-vpn_p25',
+    );
+    assert.equal(
+      resolveInterfaceAlias('', null, 'gei_1/15', 'gei_1/15 hamster_vpn'),
+      'hamster_vpn',
+    );
+    assert.equal(
+      resolveInterfaceAlias('', null, 'smartgroup1', 'smartgroup1 sprinter_vpn'),
+      'sprinter_vpn',
+    );
+    assert.equal(
+      resolveInterfaceAlias('', null, 'xgei_2/2', 'XGEI_2/2   uplink_core'),
+      'uplink_core',
+    );
+    assert.equal(resolveInterfaceAlias('', null, 'gei_1/1', 'gei_1/1'), null);
+    assert.equal(resolveInterfaceAlias('', null, 'gei_1/1', 'gei_1/1   '), null);
+    assert.equal(resolveInterfaceAlias('', null, 'gei_1/1', 'gei_1/10 foo'), null);
+    assert.equal(
+      resolveInterfaceAlias('', null, 'gei_1/1', 'gei_1/1 Ethernet Interface Port 1'),
+      null,
+    );
+    assert.equal(
+      resolveInterfaceAlias('Existing-Alias', null, 'xgei_2/2', 'xgei_2/2 ignored'),
+      'Existing-Alias',
+    );
+    assert.equal(
+      resolveInterfaceAlias('', 'Fiber Uplink (F)', 'xgei_2/2', 'xgei_2/2 ignored'),
+      'Fiber Uplink (F)',
+    );
+    assert.equal(
+      resolveInterfaceAlias('Ethernet Interface Port 17', null, 'gei_1/15', 'gei_1/15 hamster_vpn'),
+      'hamster_vpn',
+    );
 
     // 6. Rollup 1m -> 5m -> 30m weighted average + retention pruning
     const hostRow = db.prepare('SELECT id FROM hosts WHERE hostname = ?').get('sw-missing-flag') as {
@@ -405,7 +441,7 @@ async function runWorkerVerification(): Promise<void> {
             return { oid, type: snmp.ObjectType.Counter, value: 16_000 };
           });
         },
-        close: () => {},
+        close: () => { },
       };
     };
 
@@ -473,7 +509,7 @@ async function runWorkerVerification(): Promise<void> {
           return { oid, type: snmp.ObjectType.Counter, value: 25_000 };
         });
       },
-      close: () => {},
+      close: () => { },
     });
 
     const outcome8c1 = await pollSingleHost(
@@ -551,7 +587,7 @@ async function runWorkerVerification(): Promise<void> {
           inFlightBulk -= 1;
         }
       },
-      close: () => {},
+      close: () => { },
     });
 
     const oltOutcome = await pollSingleHost(hostOltBulk, oltIfaces, slotMs, minTs, oltBulkTransport);
@@ -576,7 +612,7 @@ async function runWorkerVerification(): Promise<void> {
             type: snmp.ObjectType.Counter64,
             value: 50_000n,
           })),
-        close: () => {},
+        close: () => { },
       };
     };
     const largeOltHost: PollHostRow = { ...hostOltBulk, id: 9007 };
@@ -607,11 +643,11 @@ async function runWorkerVerification(): Promise<void> {
           });
         }
         if (baseOid === '1.3.6.1.2.1.31.1.1.1.10') {
-          await new Promise<void>(() => {});
+          await new Promise<void>(() => { });
         }
         return [];
       },
-      close: () => {},
+      close: () => { },
     });
     const partialOutcome = await pollSingleHost(
       { ...hostOltBulk, id: 9008 },
@@ -673,7 +709,7 @@ async function runWorkerVerification(): Promise<void> {
         }
         return rows;
       },
-      close: () => {},
+      close: () => { },
     });
 
     const heavyCycle1 = await runSnmpPoll(
@@ -747,7 +783,7 @@ async function runWorkerVerification(): Promise<void> {
         }
         return rows;
       },
-      close: () => {},
+      close: () => { },
     });
 
     await runSnmpPoll(
@@ -827,7 +863,7 @@ async function runWorkerVerification(): Promise<void> {
           return { oid, type: snmp.ObjectType.Counter, value: 40_000 };
         });
       },
-      close: () => {},
+      close: () => { },
     });
     const outcomeHybrid1 = await pollSingleHost(
       hostHybrid,
@@ -883,7 +919,7 @@ async function runWorkerVerification(): Promise<void> {
         }
         return oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter, value: 30_000 }));
       },
-      close: () => {},
+      close: () => { },
     });
     const outcomePartial = await pollSingleHost(
       hostPartialFault,
@@ -917,7 +953,7 @@ async function runWorkerVerification(): Promise<void> {
             ? { oid, type: snmp.ObjectType.TimeTicks, value: 100_000 }
             : { oid, type: snmp.ObjectType.EndOfMibView, value: null },
         ),
-      close: () => {},
+      close: () => { },
     });
 
     await runSnmpPoll(db, [desHostId], 4, undefined, slotMs, minTs, zeroSampleTransport);
@@ -949,7 +985,7 @@ async function runWorkerVerification(): Promise<void> {
             ? { oid, type: snmp.ObjectType.TimeTicks, value: 106_000 }
             : { oid, type: snmp.ObjectType.Counter, value: 123_456 },
         ),
-      close: () => {},
+      close: () => { },
     });
 
     await runSnmpPoll(db, [desHostId], 4, undefined, slotMs + 60_000, minTs + 60, healthyTransport);
@@ -972,7 +1008,7 @@ async function runWorkerVerification(): Promise<void> {
     // 9a. pollSingleHost must abort a hanging net-snmp callback within hostTimeoutMs and close transport
     let hangingClosed = false;
     const hangingTransport: SnmpPollTransportFactory = () => ({
-      get: () => new Promise(() => {}),
+      get: () => new Promise(() => { }),
       close: () => {
         hangingClosed = true;
       },
@@ -1005,7 +1041,7 @@ async function runWorkerVerification(): Promise<void> {
     const scheduler = new PollerScheduler(
       db,
       { hostsDir, snmpConcurrency: 4, slotWatchdogMs: 120 },
-      () => {},
+      () => { },
     );
     let slot1Entered = false;
     let slot2ExecutedWhileSlot1Running = false;
@@ -1040,7 +1076,7 @@ async function runWorkerVerification(): Promise<void> {
         ip: '198.51.100.51',
         phase: 'snmp',
       });
-      await new Promise<void>(() => {});
+      await new Promise<void>(() => { });
     });
     assert.equal(wedgedResult.skipped, false);
     assert.equal(wedgedResult.timedOut, true);
@@ -1050,7 +1086,7 @@ async function runWorkerVerification(): Promise<void> {
       'Watchdog must force-release wedged slot lock',
     );
 
-    const nextSlot2Result = await scheduler.runPollSlotWithWatchdog(2, async () => {});
+    const nextSlot2Result = await scheduler.runPollSlotWithWatchdog(2, async () => { });
     assert.equal(nextSlot2Result.skipped, false, 'Slot 2 must execute on next cycle after watchdog release');
     assert.equal(nextSlot2Result.timedOut, false);
 
@@ -1129,7 +1165,7 @@ async function runWorkerVerification(): Promise<void> {
           ...oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter, value: 50_000 })),
         ];
       },
-      close: () => {},
+      close: () => { },
     });
     const malformedOutcome = await pollSingleHost(
       {
@@ -1264,7 +1300,7 @@ async function runWorkerVerification(): Promise<void> {
           }
           return oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter64, value: 1_000_000n }));
         },
-        close: () => {},
+        close: () => { },
       };
     };
 
@@ -1346,7 +1382,7 @@ async function runWorkerVerification(): Promise<void> {
         }
         return oids.map((oid) => ({ oid, type: snmp.ObjectType.Counter64, value: octetsCounter }));
       },
-      close: () => {},
+      close: () => { },
     });
 
     const bufBaseSlotMs = (now + 600) * 1000;
@@ -1490,12 +1526,12 @@ async function runWorkerVerification(): Promise<void> {
     const rolledMerged1 = db
       .prepare('SELECT in_avg, in_max, out_avg, out_max, samples FROM metrics_5m WHERE interface_id = ? AND ts = ?')
       .get(mergedIf1, rollupMergeBaseTs) as {
-      in_avg: number;
-      in_max: number;
-      out_avg: number;
-      out_max: number;
-      samples: number;
-    };
+        in_avg: number;
+        in_max: number;
+        out_avg: number;
+        out_max: number;
+        samples: number;
+      };
     assert.deepEqual(rolledMerged1, {
       in_avg: 2500,
       in_max: 4000,
@@ -1506,12 +1542,12 @@ async function runWorkerVerification(): Promise<void> {
     const rolledMerged2 = db
       .prepare('SELECT in_avg, in_max, out_avg, out_max, samples FROM metrics_5m WHERE interface_id = ? AND ts = ?')
       .get(mergedIf2, rollupMergeBaseTs) as {
-      in_avg: number;
-      in_max: number;
-      out_avg: number;
-      out_max: number;
-      samples: number;
-    };
+        in_avg: number;
+        in_max: number;
+        out_avg: number;
+        out_max: number;
+        samples: number;
+      };
     assert.deepEqual(rolledMerged2, {
       in_avg: 7000,
       in_max: 8000,
@@ -1524,7 +1560,7 @@ async function runWorkerVerification(): Promise<void> {
     const shutdownScheduler = new PollerScheduler(
       db,
       { hostsDir, snmpConcurrency: 1, demoMode: false },
-      () => {},
+      () => { },
     );
     await shutdownScheduler.runPollSlotWithWatchdog(5, async () => {
       // Simulate direct poller buffering into shutdownScheduler's internal PollWriteBuffer via flush test
@@ -1564,7 +1600,7 @@ async function runWorkerVerification(): Promise<void> {
     const watchdogAbortScheduler = new PollerScheduler(
       db,
       { hostsDir, snmpConcurrency: 1, slotWatchdogMs: 80 },
-      () => {},
+      () => { },
     );
     const watchdogResult = await watchdogAbortScheduler.runPollSlotWithWatchdog(4, async (_activeHosts, signal) => {
       await runSnmpPoll(
@@ -1577,7 +1613,7 @@ async function runWorkerVerification(): Promise<void> {
         () => {
           startedQueuedHosts += 1;
           return {
-            get: () => new Promise(() => {}),
+            get: () => new Promise(() => { }),
             close: () => {
               closedByWatchdog = true;
             },

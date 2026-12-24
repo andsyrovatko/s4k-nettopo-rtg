@@ -94,6 +94,7 @@ export function isPonOnuInterface(ifName?: string | null, ifDescr?: string | nul
   return check(ifName) || check(ifDescr);
 }
 
+const GENERIC_INTERFACE_ALIAS_RE = /^Ethernet Interface Port\b/i;
 const VERBOSE_DLINK_PORT_RE = /^(?:D-Link\b.*?|Ethernet\s+Interface\s+)\bPort\s+(\d+(?:\/\d+)*(?:\s*\([A-Za-z0-9]+\))?)/i;
 const SIMPLE_DLINK_PORT_RE = /^Port\s+(\d+(?:\/\d+)*(?:\s*\([A-Za-z0-9]+\))?)$/i;
 const DLINK_ENCAP_TAG_RE = /^802\.1Q\s+Encapsulation\s+Tag\b/i;
@@ -135,15 +136,34 @@ export function normalizeInterfaceName(
 export function resolveInterfaceAlias(
   stdAliasRaw: string | null | undefined,
   enterpriseAliasRaw?: string | null | undefined,
+  ifNameRaw?: string | null | undefined,
+  ifDescrRaw?: string | null | undefined,
 ): string | null {
   const stdAlias = stdAliasRaw?.trim() || '';
-  const enterpriseAlias = enterpriseAliasRaw?.trim() || '';
-  const isDefaultOrEmpty = !stdAlias || /^Ethernet Interface Port\b/i.test(stdAlias);
-
-  if (isDefaultOrEmpty) {
-    return enterpriseAlias || null;
+  if (stdAlias && !GENERIC_INTERFACE_ALIAS_RE.test(stdAlias)) {
+    return stdAlias;
   }
-  return stdAlias;
+
+  const enterpriseAlias = enterpriseAliasRaw?.trim() || '';
+  if (enterpriseAlias && !GENERIC_INTERFACE_ALIAS_RE.test(enterpriseAlias)) {
+    return enterpriseAlias;
+  }
+
+  const ifName = ifNameRaw?.trim() || '';
+  const ifDescr = ifDescrRaw?.trim() || '';
+  if (
+    ifName &&
+    ifDescr.length > ifName.length &&
+    ifDescr.slice(0, ifName.length).toLowerCase() === ifName.toLowerCase() &&
+    /\s/.test(ifDescr.charAt(ifName.length))
+  ) {
+    const suffix = ifDescr.slice(ifName.length).trim();
+    if (suffix && !GENERIC_INTERFACE_ALIAS_RE.test(suffix)) {
+      return suffix;
+    }
+  }
+
+  return null;
 }
 
 export function shouldAutoHideInterface(
@@ -364,7 +384,7 @@ export async function discoverHostInterfaces(
         const walk = unwrapSettledSubtree(item);
         for (const vb of walk.varbinds) {
           const val = varbindToString(vb.value);
-          if (!val || /^Ethernet Interface Port\b/i.test(val)) {
+          if (!val || GENERIC_INTERFACE_ALIAS_RE.test(val)) {
             continue;
           }
           // Match trailing .<ifIndex>.<mediumType> (mediumType 2 = fiber, 1 = copper)
@@ -395,7 +415,12 @@ export async function discoverHostInterfaces(
       const highMbps = ifHighSpeedMap.get(idx) ?? 0;
       const speedBps = highMbps > 0 ? highMbps * 1_000_000 : (ifSpeedMap.get(idx) ?? 0);
       const enterpriseAlias = fiberAliasMap.get(idx) ?? copperFallbackMap.get(idx);
-      const resolvedAlias = resolveInterfaceAlias(ifAliasMap.get(idx), enterpriseAlias);
+      const resolvedAlias = resolveInterfaceAlias(
+        ifAliasMap.get(idx),
+        enterpriseAlias,
+        rawName,
+        rawDescr,
+      );
 
       byIndex.set(idx, {
         ifIndex: idx,
@@ -421,19 +446,19 @@ export async function discoverHostInterfaces(
          WHERE host_id = ?`,
       )
       .all(hostId) as Array<{
-      id: number;
-      if_index: number;
-      if_descr: string | null;
-      if_name: string | null;
-      if_alias: string | null;
-      if_type: number | null;
-      speed_bps: number;
-      admin_status: number | null;
-      oper_status: number | null;
-      is_hidden: number;
-      is_stale: number;
-      stale_since: number | null;
-    }>;
+        id: number;
+        if_index: number;
+        if_descr: string | null;
+        if_name: string | null;
+        if_alias: string | null;
+        if_type: number | null;
+        speed_bps: number;
+        admin_status: number | null;
+        oper_status: number | null;
+        is_hidden: number;
+        is_stale: number;
+        stale_since: number | null;
+      }>;
     const existingByIndex = new Map(existingRows.map((row) => [row.if_index, row]));
 
     const insertInterface = db.prepare(`
